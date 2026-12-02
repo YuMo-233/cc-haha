@@ -47,6 +47,7 @@ function completeTurn(): void {
 describe('queued prompt auto-send (#1988, #2002)', () => {
   beforeEach(() => {
     vi.useFakeTimers()
+    localStorage.clear()
     vi.spyOn(wsManager, 'send').mockImplementation(() => {})
     useQueueSendPreferenceStore.setState({ sendQueuedMessagesAtOnce: false })
     useChatStore.setState({
@@ -168,5 +169,119 @@ describe('queued prompt auto-send (#1988, #2002)', () => {
 
     expect(sentContents()).toEqual(['stranded one'])
     expect(queuedContents()).toEqual(['stranded two'])
+  })
+
+  it('holds the queue while a permission card is open', () => {
+    const request = { requestId: 'perm-1', toolName: 'Bash', input: {} }
+    useChatStore.setState({
+      sessions: {
+        [QUEUE_SESSION]: sessionState({
+          chatState: 'idle',
+          pendingPermission: request,
+          pendingPermissions: { [request.requestId]: request },
+        }),
+      },
+    })
+    queue('behind the approval')
+
+    useChatStore.getState().flushQueuedUserMessages(QUEUE_SESSION)
+
+    expect(sentContents()).toEqual([])
+    expect(queuedContents()).toEqual(['behind the approval'])
+  })
+
+  it('holds the queue while an AskUserQuestion is pending', () => {
+    const request = {
+      requestId: 'ask-1',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-1',
+      input: { questions: [{ question: 'Pick one?', options: [{ label: 'A' }] }] },
+    }
+    useChatStore.setState({
+      sessions: {
+        [QUEUE_SESSION]: sessionState({
+          chatState: 'idle',
+          pendingPermission: request,
+          pendingPermissions: { [request.requestId]: request },
+        }),
+      },
+    })
+    queue('waiting on the answer')
+
+    useChatStore.getState().flushQueuedUserMessages(QUEUE_SESSION)
+
+    expect(sentContents()).toEqual([])
+    expect(queuedContents()).toEqual(['waiting on the answer'])
+  })
+
+  it('holds the queue while a background sub-agent is still running', () => {
+    useChatStore.setState({
+      sessions: {
+        [QUEUE_SESSION]: sessionState({
+          chatState: 'idle',
+          backgroundAgentTasks: {
+            'task-1': { id: 'task-1', status: 'running', taskType: 'local_agent' } as never,
+          },
+        }),
+      },
+    })
+    queue('behind the sub-agent')
+
+    useChatStore.getState().flushQueuedUserMessages(QUEUE_SESSION)
+
+    expect(sentContents()).toEqual([])
+    expect(queuedContents()).toEqual(['behind the sub-agent'])
+  })
+
+  it('does not auto-send a queue restored from a previous run', () => {
+    useChatStore.setState({
+      sessions: {
+        [QUEUE_SESSION]: sessionState({
+          chatState: 'idle',
+          queuedUserMessages: [{ id: 'restored-1', content: 'from disk', displayContent: 'from disk', createdAt: 1 }],
+          queuedMessagesPaused: 'restored',
+        }),
+      },
+    })
+
+    completeTurn()
+
+    expect(sentContents()).toEqual([])
+    expect(queuedContents()).toEqual(['from disk'])
+  })
+
+  it('resumeQueuedMessages clears a restored pause and drains one prompt', () => {
+    useChatStore.setState({
+      sessions: {
+        [QUEUE_SESSION]: sessionState({
+          chatState: 'idle',
+          queuedUserMessages: [{ id: 'restored-1', content: 'from disk', displayContent: 'from disk', createdAt: 1 }],
+          queuedMessagesPaused: 'restored',
+        }),
+      },
+    })
+
+    useChatStore.getState().resumeQueuedMessages(QUEUE_SESSION)
+
+    expect(sentContents()).toEqual(['from disk'])
+    expect(useChatStore.getState().sessions[QUEUE_SESSION]?.queuedMessagesPaused).toBeUndefined()
+  })
+
+  it('discardQueuedMessages empties the queue and clears the pause', () => {
+    useChatStore.setState({
+      sessions: {
+        [QUEUE_SESSION]: sessionState({
+          chatState: 'idle',
+          queuedUserMessages: [{ id: 'restored-1', content: 'from disk', displayContent: 'from disk', createdAt: 1 }],
+          queuedMessagesPaused: 'restored',
+        }),
+      },
+    })
+
+    useChatStore.getState().discardQueuedMessages(QUEUE_SESSION)
+
+    expect(queuedContents()).toEqual([])
+    expect(sentContents()).toEqual([])
+    expect(useChatStore.getState().sessions[QUEUE_SESSION]?.queuedMessagesPaused).toBeUndefined()
   })
 })

@@ -39,6 +39,11 @@ import {
   VISUAL_SELECTION_PROMPT_FOOTER,
 } from '../lib/selectionComposer'
 import { hasRunningBackgroundTasks, hasRunningSubagentTasks } from '../lib/backgroundTasks'
+import {
+  deletePersistedSession,
+  persistSessionQueue,
+  readPersistedQueue,
+} from './queuedMessagesPersistenceStore'
 import { AGENT_LIFECYCLE_TYPES } from '../types/team'
 import type { ComposerAttachment } from '../lib/composerAttachments'
 import type { ComposerMention } from '../lib/composerMentions'
@@ -137,7 +142,7 @@ export type QueuedUserMessage = {
  * rejected send leaves later prompts queued until the user explicitly sends or
  * withdraws one, matching the phone app's pause message.
  */
-export type QueuedMessageAutoSendPause = 'turn-error' | 'send-failed'
+export type QueuedMessageAutoSendPause = 'turn-error' | 'send-failed' | 'restored'
 
 export type ComposerReferenceInsertion = {
   text: string
@@ -647,6 +652,14 @@ type ChatStore = {
    * repeatedly — it no-ops while busy or paused.
    */
   flushQueuedUserMessages: (sessionId: string) => void
+  /**
+   * The user clicked "send": clear the pause and drain per the preference. This
+   * is the only way a paused queue (`turn-error`, `send-failed`, or a queue
+   * restored from disk) resumes.
+   */
+  resumeQueuedMessages: (sessionId: string) => void
+  /** The user clicked "withdraw": drop the queue and forget it on disk too. */
+  discardQueuedMessages: (sessionId: string) => void
   clearMessages: (sessionId: string) => void
   dismissPromptSuggestion: (sessionId: string) => void
   handleServerMessage: (sessionId: string, msg: ServerMessage) => void
@@ -2533,6 +2546,18 @@ function releaseQueuedUserMessages(get: () => ChatStore, sessionId: string): voi
     session.isPreparingTurn === true ||
     session.queuedMessagesPaused !== undefined
   ) return
+  // An idle snapshot does not mean the user is free to receive prompts: a diff
+  // review, a computer-use grant, or an AskUserQuestion still holds the turn
+  // open, and a background sub-agent is still working. Auto-draining in those
+  // windows is the "queued message fired while I was mid-approval" bug — the
+  // prompt jumps in ahead of the user's decision. Stay put until the card is
+  // resolved (the resolve path re-releases) or the user sends explicitly.
+  if (
+    hasPendingPermissionRequests(session) ||
+    hasPendingAskUserQuestion(session) ||
+    hasRunningBackgroundTasks(session.backgroundAgentTasks) ||
+    session.restoreIdleAfterPermissions === true
+  ) return
   const queued = session.queuedUserMessages ?? []
   if (queued.length === 0) return
   if (sendsQueuedMessagesAtOnce()) {
@@ -2540,6 +2565,21 @@ function releaseQueuedUserMessages(get: () => ChatStore, sessionId: string): voi
     return
   }
   get().sendQueuedUserMessage(sessionId, queued[0]!.id)
+}
+
+/**
+ * Mirror a session's queue to localStorage after any mutation. Reading the
+ * queue back out of the freshly-set state (rather than passing it in) keeps the
+ * on-disk copy in lockstep with the in-memory one even when several mutations
+ * land in one tick.
+ */
+function persistQueueFromState(get: () => ChatStore, sessionId: string): void {
+  const session = get().sessions[sessionId]
+  persistSessionQueue(
+    sessionId,
+    session?.queuedUserMessages ?? [],
+    session?.queuedMessagesPaused,
+  )
 }
 
 type SlashCommandState = PerSessionState['slashCommands'][number]
@@ -3480,6 +3520,21 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
     advanceHistoryLifecycle(sessionId)
 
+    // A fresh renderer has no in-memory queue for this session: reopen the one
+    // this machine saved before the last restart. Anything restored from disk
+    // stays paused so it cannot fire on its own — the user has to click
+    // "continue" after the app comes back up. A live in-memory queue wins over
+    // the disk copy, so an ordinary reconnect never clobbers unsent drafts.
+    const persistedQueue = existing?.queuedUserMessages?.length
+      ? null
+      : readPersistedQueue(sessionId)
+    const restoredQueue = existing?.queuedUserMessages?.length
+      ? existing.queuedUserMessages
+      : persistedQueue?.messages ?? []
+    const restoredPause = existing?.queuedMessagesPaused !== undefined
+      ? existing.queuedMessagesPaused
+      : (persistedQueue?.messages.length ? 'restored' as const : undefined)
+
     set((s) => ({
       sessions: {
         ...s.sessions,
@@ -3501,7 +3556,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           composerDraft: existing?.composerDraft ?? null,
           composerPrefill: existing?.composerPrefill ?? null,
           repositoryLaunchDraft: existing?.repositoryLaunchDraft ?? null,
-          queuedUserMessages: existing?.queuedUserMessages ?? [],
+          queuedUserMessages: restoredQueue,
+          ...(restoredPause !== undefined ? { queuedMessagesPaused: restoredPause } : {}),
           backgroundAgentTasks: existing?.backgroundAgentTasks ?? {},
           agentTaskNotifications: existing?.agentTaskNotifications ?? {},
         },
@@ -5076,6 +5132,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         },
       }
     })
+    persistQueueFromState(get, sessionId)
     return id
   },
 
@@ -5094,6 +5151,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             : message),
       })),
     }))
+    persistQueueFromState(get, sessionId)
   },
 
   removeQueuedUserMessage: (sessionId, messageId) => {
@@ -5107,6 +5165,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         }
       }),
     }))
+    persistQueueFromState(get, sessionId)
   },
 
   reorderQueuedUserMessage: (sessionId, messageId, toIndex) => {
@@ -5123,10 +5182,39 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         return { queuedUserMessages: next }
       }),
     }))
+    persistQueueFromState(get, sessionId)
   },
 
   flushQueuedUserMessages: (sessionId) => {
     releaseQueuedUserMessages(get, sessionId)
+  },
+
+  resumeQueuedMessages: (sessionId) => {
+    set((state) => {
+      const session = state.sessions[sessionId]
+      if (!session || session.queuedMessagesPaused === undefined) return {}
+      return {
+        sessions: updateSessionIn(state.sessions, sessionId, () => ({
+          queuedMessagesPaused: undefined,
+        })),
+      }
+    })
+    persistQueueFromState(get, sessionId)
+    releaseQueuedUserMessages(get, sessionId)
+  },
+
+  discardQueuedMessages: (sessionId) => {
+    set((state) => {
+      const session = state.sessions[sessionId]
+      if (!session) return {}
+      return {
+        sessions: updateSessionIn(state.sessions, sessionId, () => ({
+          queuedUserMessages: [],
+          queuedMessagesPaused: undefined,
+        })),
+      }
+    })
+    deletePersistedSession(sessionId)
   },
 
   sendQueuedUserMessage: (sessionId, messageId) => {
@@ -5152,6 +5240,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             queuedMessagesPaused: 'send-failed',
           })),
         }))
+        persistQueueFromState(get, sessionId)
       }
       return
     }
@@ -5166,6 +5255,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           queuedMessagesPaused: 'send-failed',
         })),
       }))
+      persistQueueFromState(get, sessionId)
       return
     }
 
@@ -5186,6 +5276,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         }
       }),
     }))
+    persistQueueFromState(get, sessionId)
 
     wsManager.send(sessionId, outgoing)
   },
@@ -5222,6 +5313,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       backgroundContinueNoticeId: undefined,
       promptSuggestion: null,
     })) }))
+    deletePersistedSession(sessionId)
   },
 
   dismissPromptSuggestion: (sessionId) => {
@@ -6491,6 +6583,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }
         })
         useTabStore.getState().updateTabStatus(sessionId, 'error')
+        // The turn-error pause is what stops the queue on disk too: persisted now
+        // so a crash right after an error reopens paused, not mid-drain.
+        persistQueueFromState(get, sessionId)
         {
           const session = get().sessions[sessionId]
           if (session?.elapsedTimer) {

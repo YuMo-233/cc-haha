@@ -8,6 +8,7 @@ import { t } from '../i18n'
 import { teamMemberSessionId } from '../types/team'
 import { readTabBehavior } from '../lib/tabBehavior'
 import { useUIStore } from './uiStore'
+import { deletePersistedSession } from './queuedMessagesPersistenceStore'
 
 const TAB_STORAGE_KEY = 'cc-haha-open-tabs'
 const MAX_CLOSED_SESSION_TABS = 10
@@ -412,7 +413,10 @@ export const useTabStore = create<TabStore>((set, get) => ({
   },
 
   markSessionsDeleted: (sessionIds) => {
-    for (const sessionId of sessionIds) deletedSessionIds.add(sessionId)
+    for (const sessionId of sessionIds) {
+      deletedSessionIds.add(sessionId)
+      deletePersistedSession(sessionId)
+    }
     const { closedSessionTabs } = get()
     if (!closedSessionTabs.some((tab) => deletedSessionIds.has(tab.sessionId))) return
     set({ closedSessionTabs: closedSessionTabs.filter((tab) => !deletedSessionIds.has(tab.sessionId)) })

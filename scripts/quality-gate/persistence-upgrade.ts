@@ -147,6 +147,11 @@ const checks: Check[] = [
     command: ['bun', 'run', 'test', '--', '--run', 'src/lib/persistenceMigrations.test.ts'],
     cwd: 'desktop',
   },
+  {
+    title: 'Queued user messages survive a restart with attachment blobs stripped',
+    command: ['bun', 'run', 'test', '--', '--run', 'src/stores/queuedMessagesPersistenceStore.test.ts'],
+    cwd: 'desktop',
+  },
 ]
 
 async function runCheck(check: Check): Promise<number> {

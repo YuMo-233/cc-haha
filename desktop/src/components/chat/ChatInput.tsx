@@ -257,7 +257,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     clearComposerPrefill,
     clearComposerInsertion,
     queueUserMessage,
-    flushQueuedUserMessages,
     setPreparingTurn,
     dismissPromptSuggestion,
   } = useChatStore(useShallow((s) => ({
@@ -266,7 +265,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     clearComposerPrefill: s.clearComposerPrefill,
     clearComposerInsertion: s.clearComposerInsertion,
     queueUserMessage: s.queueUserMessage,
-    flushQueuedUserMessages: s.flushQueuedUserMessages,
     setPreparingTurn: s.setPreparingTurn,
     dismissPromptSuggestion: s.dismissPromptSuggestion,
   })))
@@ -299,23 +297,15 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     ? t('chat.pendingMessagePausedTurnError')
     : queuedMessagesPaused === 'send-failed'
       ? t('chat.pendingMessagePausedSendFailed')
-      : undefined
-  // A prompt can outlive the completion that should have released it — a
-  // message queued just as the turn finished, or a completion missed across a
-  // reconnect (#1988). The store also drains on server idle snapshots; this
-  // reconciles the open composer the moment it is rendered idle with a queue.
-  useEffect(() => {
-    // Wait for the authoritative reconnect snapshot: the pre-sync permission
-    // snapshot also reports idle, and sending before session_state arrives
-    // would let that stale answer clobber the turn we just started.
-    if (
-      !activeTabId ||
-      chatState !== 'idle' ||
-      sessionState?.awaitingReconnectSync === true ||
-      queuedUserMessages.length === 0
-    ) return
-    flushQueuedUserMessages(activeTabId)
-  }, [activeTabId, chatState, queuedUserMessages.length, sessionState?.awaitingReconnectSync, flushQueuedUserMessages])
+      : queuedMessagesPaused === 'restored'
+        ? t('chat.pendingMessagePausedRestored')
+        : undefined
+  // Queue draining lives entirely in the store (idle snapshots, status idle,
+  // message_complete, and explicit flush). A second drainer here used to fire
+  // on every queue-length change, so a prompt queued while a permission card or
+  // a background sub-agent was still holding the turn could be sent the moment
+  // the composer re-rendered idle (#1988). Removed: the store reconciliator
+  // already covers the missed-completion case with the same idle guard.
   const promptSuggestion = sessionState?.promptSuggestion ?? null
   const nextPromptSuggestionsEnabled = useSettingsStore((state) => state.nextPromptSuggestionsEnabled)
   const runtimeSelection = useSessionRuntimeStore((state) =>

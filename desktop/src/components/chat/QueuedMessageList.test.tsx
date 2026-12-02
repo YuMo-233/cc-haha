@@ -96,4 +96,57 @@ describe('QueuedMessageList', () => {
 
     expect(screen.getByText(/previous turn ended with an error/i)).toBeInTheDocument()
   })
+
+  it('offers continue and withdraw-all controls while paused', () => {
+    useChatStore.setState({
+      sessions: {
+        [SESSION_ID]: {
+          ...createDefaultSessionState(),
+          chatState: 'streaming',
+          queuedUserMessages: [{ id: 'q-0', content: 'from disk', displayContent: 'from disk', createdAt: 0 }],
+          queuedMessagesPaused: 'restored',
+        },
+      },
+    })
+    render(
+      <QueuedMessageList
+        sessionId={SESSION_ID}
+        messages={useChatStore.getState().sessions[SESSION_ID]!.queuedUserMessages!}
+        pausedReason="Restored after a restart."
+        guideDisabled={false}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    // Still streaming, so clearing the pause must not fire the prompt.
+    expect(useChatStore.getState().sessions[SESSION_ID]?.queuedMessagesPaused).toBeUndefined()
+    expect(useChatStore.getState().sessions[SESSION_ID]?.queuedUserMessages).toHaveLength(1)
+  })
+
+  it('withdraws every queued message while paused', () => {
+    useChatStore.setState({
+      sessions: {
+        [SESSION_ID]: {
+          ...createDefaultSessionState(),
+          chatState: 'streaming',
+          queuedUserMessages: [{ id: 'q-0', content: 'from disk', displayContent: 'from disk', createdAt: 0 }],
+          queuedMessagesPaused: 'restored',
+        },
+      },
+    })
+    render(
+      <QueuedMessageList
+        sessionId={SESSION_ID}
+        messages={useChatStore.getState().sessions[SESSION_ID]!.queuedUserMessages!}
+        pausedReason="Restored after a restart."
+        guideDisabled={false}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Withdraw all' }))
+
+    expect(useChatStore.getState().sessions[SESSION_ID]?.queuedUserMessages).toEqual([])
+    expect(useChatStore.getState().sessions[SESSION_ID]?.queuedMessagesPaused).toBeUndefined()
+  })
 })

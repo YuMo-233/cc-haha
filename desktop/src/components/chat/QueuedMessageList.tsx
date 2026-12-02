@@ -40,13 +40,22 @@ export function QueuedMessageList({
   pausedReason?: string
   guideDisabled: boolean
 }) {
-  const { updateQueuedUserMessage, removeQueuedUserMessage, reorderQueuedUserMessage, sendQueuedUserMessage } =
-    useChatStore(useShallow((store) => ({
-      updateQueuedUserMessage: store.updateQueuedUserMessage,
-      removeQueuedUserMessage: store.removeQueuedUserMessage,
-      reorderQueuedUserMessage: store.reorderQueuedUserMessage,
-      sendQueuedUserMessage: store.sendQueuedUserMessage,
-    })))
+  const {
+    updateQueuedUserMessage,
+    removeQueuedUserMessage,
+    reorderQueuedUserMessage,
+    sendQueuedUserMessage,
+    resumeQueuedMessages,
+    discardQueuedMessages,
+  } = useChatStore(useShallow((store) => ({
+    updateQueuedUserMessage: store.updateQueuedUserMessage,
+    removeQueuedUserMessage: store.removeQueuedUserMessage,
+    reorderQueuedUserMessage: store.reorderQueuedUserMessage,
+    sendQueuedUserMessage: store.sendQueuedUserMessage,
+    resumeQueuedMessages: store.resumeQueuedMessages,
+    discardQueuedMessages: store.discardQueuedMessages,
+  })))
+  const t = useTranslation()
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingText, setEditingText] = useState('')
 
@@ -82,17 +91,34 @@ export function QueuedMessageList({
 
   return (
     // Docked top seam banner inset past the composer's 16px rounded top corners.
+    // Capped and scrollable: a long queue used to push the transcript off-screen.
     <div
       data-testid="pending-user-message-list"
-      className="surface-glass composer-seam-above relative z-[var(--z-base)] mx-5 -mb-4 flex flex-col gap-1.5 rounded-t-[var(--radius-2xl)] border border-b-0 border-[var(--color-surface-glass-border)] px-3 pb-5 pt-2.5"
+      className="surface-glass composer-seam-above relative z-[var(--z-base)] mx-5 -mb-4 flex max-h-[min(40dvh,360px)] flex-col gap-1.5 overflow-y-auto overscroll-contain rounded-t-[var(--radius-2xl)] border border-b-0 border-[var(--color-surface-glass-border)] px-3 pb-5 pt-2.5 [scrollbar-width:thin]"
     >
       {pausedReason ? (
-        <p
+        <div
           role="status"
-          className="rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-2 py-1 text-xs leading-[1.5] text-[var(--color-on-warning-container)]"
+          className="sticky top-0 z-10 flex items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-2 py-1 text-xs leading-[1.5] text-[var(--color-on-warning-container)]"
         >
-          {pausedReason}
-        </p>
+          <span className="min-w-0 flex-1">{pausedReason}</span>
+          <Button
+            size="sm"
+            variant="secondary"
+            className="shrink-0"
+            onClick={() => resumeQueuedMessages(sessionId)}
+          >
+            {t('chat.pendingMessageResume')}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="shrink-0"
+            onClick={() => discardQueuedMessages(sessionId)}
+          >
+            {t('chat.pendingMessageDiscard')}
+          </Button>
+        </div>
       ) : null}
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
         <SortableContext items={ids} strategy={verticalListSortingStrategy}>
