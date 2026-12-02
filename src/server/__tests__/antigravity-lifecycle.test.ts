@@ -487,13 +487,18 @@ describe('Antigravity CLI update, login, and logout lifecycle', () => {
     const superseded = expect(firstStart).rejects.toThrow(/superseded/i)
     // Wait until the first login subprocess has actually read the gated state.
     await waitForLogEntry(fake.logFile, entry => entry.loginSleepMs === 0)
-    // The second login starts from a gate-free state so it completes immediately.
+    // The second login starts from a gate-free state so it can complete on its own.
     await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginDelayMs: 0 }), 'utf8')
-    const secondStart = await startAntigravityLogin()
-    // Release the parked first login only after the second has bumped the generation.
+    // `startAntigravityLogin` bumps `loginFlowGeneration` synchronously on entry, so
+    // calling it (without awaiting) is enough to invalidate the parked first login.
+    // Awaiting it here would let a slow second startup hold the test past the gate's
+    // deadline and turn the expected supersede into a spurious "gate timed out".
+    const secondStartPromise = startAntigravityLogin()
+    // Release the parked first login now that the generation has advanced.
     await writeFile(join(fake.binDir, 'release-login'), '1', 'utf8')
     await superseded
 
+    const secondStart = await secondStartPromise
     const completed = await completeAntigravityLogin(secondStart.flowId, '4%2F0EncodedCode==')
     expect(completed.antigravity.status).toBe('ready')
   }, 20_000)
