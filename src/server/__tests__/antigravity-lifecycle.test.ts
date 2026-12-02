@@ -58,26 +58,11 @@ if (args[0] === 'acp' && args.includes('--login')) {
     process.stderr.write('Could not reach accounts.google.com\n')
     process.exit(1)
   }
-  // Record the delay this process committed to, so the test can wait until the
-  // first login process has actually read the slow state before rewriting it.
+  // Record the delay this process committed to, so the test can observe that the
+  // slow first login has actually started before rewriting the state.
   log({ loginSleepMs: state.loginDelayMs ?? 0 })
   if (state.loginDelayMs) {
     await new Promise(resolve => setTimeout(resolve, state.loginDelayMs))
-  }
-  // Hold the login flow before it emits the auth URL until the test drops a
-  // release file. This makes "supersede a still-running login" deterministic
-  // instead of racing a fixed sleep against the test's own progress.
-  if (state.loginGate) {
-    const gateFile = join(dir, 'release-login')
-    const gateDeadline = Date.now() + 10000
-    let released = false
-    while (Date.now() < gateDeadline) {
-      try { readFileSync(gateFile); released = true; break } catch { await new Promise(resolve => setTimeout(resolve, 20)) }
-    }
-    if (!released) {
-      process.stderr.write('login gate timed out without a release file\n')
-      process.exit(3)
-    }
   }
   const authUrl = 'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=test-state-123'
   process.stdout.write('Open this link in a browser to log in with Google:\n\n  ' + authUrl + '\n\nThen paste the authorization code:\n')
@@ -477,30 +462,22 @@ describe('Antigravity CLI update, login, and logout lifecycle', () => {
     }
 
     // Verify overlapping startAntigravityLogin supersedes earlier slow startup cleanly.
-    // The first login parks on a gate before it emits the auth URL, so the supersede
-    // is guaranteed to land while it is still in flight (no fixed-sleep race).
-    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginGate: true }), 'utf8')
+    // The first login delays before it emits the auth URL, so it is still in flight
+    // when the second call lands. `startAntigravityLogin` bumps `loginFlowGeneration`
+    // synchronously on entry, so calling the second login (before the first can ever
+    // emit an auth URL) guarantees the first is superseded. No gate, no log parsing.
+    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginDelayMs: 2000 }), 'utf8')
     const firstStart = startAntigravityLogin()
     // Attach the rejection expectation up front so the inevitable "superseded"
     // rejection is handled the moment it lands instead of surfacing as an
     // unhandled rejection while the second login is starting.
     const superseded = expect(firstStart).rejects.toThrow(/superseded/i)
-    // Wait until the first login subprocess has actually read the gated state.
-    await waitForLogEntry(fake.logFile, entry => entry.loginSleepMs === 0)
-    // The second login starts from a gate-free state so it can complete on its own.
-    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginDelayMs: 0 }), 'utf8')
-    // `startAntigravityLogin` bumps `loginFlowGeneration` synchronously on entry, so
-    // calling it (without awaiting) is enough to invalidate the parked first login.
-    // Awaiting it here would let a slow second startup hold the test past the gate's
-    // deadline and turn the expected supersede into a spurious "gate timed out".
-    const secondStartPromise = startAntigravityLogin()
-    // Release the parked first login now that the generation has advanced.
-    await writeFile(join(fake.binDir, 'release-login'), '1', 'utf8')
-    await superseded
-
-    const secondStart = await secondStartPromise
+    // Called synchronously after the first, so generation advances while the first
+    // is still sleeping on its 2000ms delay. Both share the same slow state.
+    const secondStart = await startAntigravityLogin()
     const completed = await completeAntigravityLogin(secondStart.flowId, '4%2F0EncodedCode==')
     expect(completed.antigravity.status).toBe('ready')
+    await superseded
   }, 20_000)
 
   test('in-flight discovery started before logout cannot overwrite signed-out state back to ready', async () => {
