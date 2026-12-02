@@ -300,12 +300,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       : queuedMessagesPaused === 'restored'
         ? t('chat.pendingMessagePausedRestored')
         : undefined
-  // Queue draining lives entirely in the store (idle snapshots, status idle,
-  // message_complete, and explicit flush). A second drainer here used to fire
-  // on every queue-length change, so a prompt queued while a permission card or
-  // a background sub-agent was still holding the turn could be sent the moment
-  // the composer re-rendered idle (#1988). Removed: the store reconciliator
-  // already covers the missed-completion case with the same idle guard.
+  // Queue draining lives entirely in the store: the idle session_state and
+  // message_complete handlers, plus permission/task resolution and an explicit
+  // flush. A second drainer here used to fire on every queue-length change, so
+  // a prompt queued while a permission card or a background sub-agent was still
+  // holding the turn could be sent the moment the composer re-rendered idle
+  // (#1988). Removed: the store reconciliator covers those cases with the same
+  // idle guard.
   const promptSuggestion = sessionState?.promptSuggestion ?? null
   const nextPromptSuggestionsEnabled = useSettingsStore((state) => state.nextPromptSuggestionsEnabled)
   const runtimeSelection = useSessionRuntimeStore((state) =>

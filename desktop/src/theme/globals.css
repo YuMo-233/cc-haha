@@ -2678,6 +2678,17 @@ html[data-touch-h5][data-touch-h5-keyboard] .app-shell-viewport {
   padding-bottom: 0px;
 }
 
+/* The queued-prompt dock is capped in dvh, but on touch H5 `dvh` keeps its full
+   height when the soft keyboard opens, so a long queue could still eat the
+   transcript. Tie the cap to the published visual-viewport height and squeeze
+   it further while the keyboard is up. */
+html[data-touch-h5] [data-testid='pending-user-message-list'] {
+  max-height: min(calc(var(--touch-h5-viewport-height, 100dvh) * 0.4), 360px);
+}
+html[data-touch-h5][data-touch-h5-keyboard] [data-testid='pending-user-message-list'] {
+  max-height: min(calc(var(--touch-h5-viewport-height, 100dvh) * 0.28), 220px);
+}
+
 /* Agent list rows reveal their edit / delete / override buttons on hover, which
    never fires on a touchscreen — the controls would be unreachable there. */
 .app-shell--mobile [data-agent-row-actions],

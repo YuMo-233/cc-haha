@@ -2536,8 +2536,7 @@ function updateSessionIn(
  * request before the next. The batch preference keeps the old behavior — the
  * first prompt starts a turn and the rest are injected into it as guides.
  */
-function releaseQueuedUserMessages(get: () => ChatStore, sessionId: string): void {
-  const session = get().sessions[sessionId]
+function queuedMessagesReleaseBlocked(session: PerSessionState | undefined): boolean {
   if (
     !session ||
     session.chatState !== 'idle' ||
@@ -2545,20 +2544,25 @@ function releaseQueuedUserMessages(get: () => ChatStore, sessionId: string): voi
     session.awaitingReconnectSync === true ||
     session.isPreparingTurn === true ||
     session.queuedMessagesPaused !== undefined
-  ) return
+  ) return true
   // An idle snapshot does not mean the user is free to receive prompts: a diff
   // review, a computer-use grant, or an AskUserQuestion still holds the turn
   // open, and a background sub-agent is still working. Auto-draining in those
   // windows is the "queued message fired while I was mid-approval" bug — the
   // prompt jumps in ahead of the user's decision. Stay put until the card is
   // resolved (the resolve path re-releases) or the user sends explicitly.
-  if (
+  return (
     hasPendingPermissionRequests(session) ||
     hasPendingAskUserQuestion(session) ||
     hasRunningBackgroundTasks(session.backgroundAgentTasks) ||
     session.restoreIdleAfterPermissions === true
-  ) return
-  const queued = session.queuedUserMessages ?? []
+  )
+}
+
+function releaseQueuedUserMessages(get: () => ChatStore, sessionId: string): void {
+  const session = get().sessions[sessionId]
+  if (queuedMessagesReleaseBlocked(session)) return
+  const queued = session!.queuedUserMessages ?? []
   if (queued.length === 0) return
   if (sendsQueuedMessagesAtOnce()) {
     for (const message of queued) get().sendQueuedUserMessage(sessionId, message.id)
@@ -3531,9 +3535,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const restoredQueue = existing?.queuedUserMessages?.length
       ? existing.queuedUserMessages
       : persistedQueue?.messages ?? []
+    // Keep the reason the queue stopped (turn error, failed send) so the banner
+    // still explains it after a restart; only a queue that was running when the
+    // app died needs the generic "restored" note.
     const restoredPause = existing?.queuedMessagesPaused !== undefined
       ? existing.queuedMessagesPaused
-      : (persistedQueue?.messages.length ? 'restored' as const : undefined)
+      : (persistedQueue?.messages.length
+          ? (persistedQueue.paused ?? 'restored' as const)
+          : undefined)
 
     set((s) => ({
       sessions: {
@@ -3994,6 +4003,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
     }
     wsManager.send(sessionId, outgoing)
+    // Starting a turn drops any pause; mirror that so a restart does not bring
+    // the stale "paused" banner back for a queue the user already moved past.
+    persistQueueFromState(get, sessionId)
     return true
   },
 
@@ -4069,6 +4081,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       const currentSession = get().sessions[sessionId]
       syncIdleTabStatus(sessionId, currentSession?.backgroundAgentTasks)
     }
+    // The guard in releaseQueuedUserMessages holds the queue while a permission
+    // card is open, so it must re-check once that card is answered.
+    releaseQueuedUserMessages(get, sessionId)
     return true
   },
 
@@ -5190,17 +5205,27 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   },
 
   resumeQueuedMessages: (sessionId) => {
-    set((state) => {
-      const session = state.sessions[sessionId]
-      if (!session || session.queuedMessagesPaused === undefined) return {}
-      return {
-        sessions: updateSessionIn(state.sessions, sessionId, () => ({
-          queuedMessagesPaused: undefined,
-        })),
-      }
-    })
-    persistQueueFromState(get, sessionId)
+    const paused = get().sessions[sessionId]?.queuedMessagesPaused
+    if (paused === undefined) return
+    const before = get().sessions[sessionId]?.queuedUserMessages?.length ?? 0
+    set((state) => ({
+      sessions: updateSessionIn(state.sessions, sessionId, () => ({
+        queuedMessagesPaused: undefined,
+      })),
+    }))
     releaseQueuedUserMessages(get, sessionId)
+    // Still held back (turn running, a permission card open)? Nothing was sent,
+    // so put the pause back — "continue" must not swallow the banner and leave
+    // the prompts stranded with no explanation.
+    const after = get().sessions[sessionId]?.queuedUserMessages?.length ?? 0
+    if (after > 0 && after === before && queuedMessagesReleaseBlocked(get().sessions[sessionId])) {
+      set((state) => ({
+        sessions: updateSessionIn(state.sessions, sessionId, () => ({
+          queuedMessagesPaused: paused,
+        })),
+      }))
+    }
+    persistQueueFromState(get, sessionId)
   },
 
   discardQueuedMessages: (sessionId) => {
@@ -6277,6 +6302,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           const currentSession = get().sessions[sessionId]
           syncIdleTabStatus(sessionId, currentSession?.backgroundAgentTasks)
         }
+        // Answering a permission card may be the last thing holding the queue.
+        releaseQueuedUserMessages(get, sessionId)
         break
       }
 
@@ -6792,6 +6819,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           clearPendingDelta(sessionId)
           clearPendingTaskToolUseIds(sessionId)
           clearPendingToolParentUseIds(sessionId)
+          // The disk mirror must die with the in-memory queue: /clear runs
+          // through this branch, not clearMessages, so without this a restart
+          // would resurrect the prompts the user just cleared.
+          deletePersistedSession(sessionId)
           useCLITaskStore.getState().clearTasks(sessionId)
           useWorkflowStore.getState().clearSession(sessionId)
           useSessionStore.getState().updateSessionTitle(sessionId, 'New Session')
@@ -6986,6 +7017,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             const now = Date.now()
             let shouldUpdateIdleTabStatus = false
             let hasRunningBackgroundAgentsAfterUpdate = false
+            let finishesModelTurn = false
             set((state) => ({
               sessions: updateSessionIn(state.sessions, targetSessionId, (session) => {
               const backgroundAgentTasks = upsertBackgroundAgentTask(
@@ -7002,6 +7034,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               // A task owned by a subagent reports to that subagent, not here.
               const continuesModel = task && !ownedBySubagent &&
                 taskResultReachesModel(task, taskEvent.status)
+              finishesModelTurn = Boolean(continuesModel)
               return {
                 ...buildBackgroundTaskSessionUpdate(session, backgroundAgentTasks, task, now),
                 ...(continuesModel
@@ -7044,6 +7077,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 targetSessionId,
                 hasRunningBackgroundAgentsAfterUpdate ? 'running' : 'idle',
               )
+            }
+            // The last sub-agent just finished: if it was the only thing holding
+            // the queue, let it go now instead of waiting for an unrelated event.
+            // A task that feeds its result back to the model keeps the turn
+            // alive, so that case is left to the completion handler.
+            const finished = taskEvent.status === 'completed' ||
+              taskEvent.status === 'failed' ||
+              taskEvent.status === 'stopped'
+            if (finished && !finishesModelTurn && !hasRunningBackgroundAgentsAfterUpdate) {
+              releaseQueuedUserMessages(get, targetSessionId)
             }
           }
         }

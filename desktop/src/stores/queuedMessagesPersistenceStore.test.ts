@@ -62,6 +62,40 @@ describe('queued message persistence', () => {
     expect('data' in stored).toBe(false)
   })
 
+  it('drops a pasted image with no path, keeping the rest of the prompt', () => {
+    persistSessionQueue('s1', [makeMessage({
+      attachments: [
+        { type: 'image', name: 'paste.png', mimeType: 'image/png', data: 'data:image/png;base64,AAAA' },
+        { type: 'file', name: 'a.ts', path: '/repo/a.ts' },
+      ],
+    })], undefined, storage)
+
+    const stored = readPersistedQueue('s1', storage)!.messages[0]!
+    expect(stored.attachments!.map((a) => a.name)).toEqual(['a.ts'])
+  })
+
+  it('drops an image-only prompt that would otherwise send empty', () => {
+    persistSessionQueue('s1', [makeMessage({
+      content: '',
+      displayContent: '',
+      attachments: [
+        { type: 'image', name: 'paste.png', mimeType: 'image/png', data: 'data:image/png;base64,AAAA' },
+      ],
+    })], undefined, storage)
+
+    expect(readPersistedQueue('s1', storage)).toBeNull()
+  })
+
+  it('rejects stored messages whose attachments are the wrong shape', () => {
+    storage.setItem(QUEUED_MESSAGES_STORAGE_KEY, JSON.stringify({
+      s1: {
+        savedAt: 1,
+        messages: [{ id: 'q', content: 'x', displayContent: 'x', createdAt: 1, attachments: 'nope' }],
+      },
+    }))
+    expect(readPersistedQueues(storage)).toEqual({})
+  })
+
   it('removes the entry when the queue drains to empty', () => {
     persistSessionQueue('s1', [makeMessage()], undefined, storage)
     persistSessionQueue('s1', [], undefined, storage)

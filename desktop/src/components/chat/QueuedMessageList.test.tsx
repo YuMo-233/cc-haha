@@ -119,8 +119,9 @@ describe('QueuedMessageList', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
 
-    // Still streaming, so clearing the pause must not fire the prompt.
-    expect(useChatStore.getState().sessions[SESSION_ID]?.queuedMessagesPaused).toBeUndefined()
+    // Still streaming, so nothing fires — and the pause stays put rather than the
+    // banner vanishing while the prompt is silently stranded.
+    expect(useChatStore.getState().sessions[SESSION_ID]?.queuedMessagesPaused).toBe('restored')
     expect(useChatStore.getState().sessions[SESSION_ID]?.queuedUserMessages).toHaveLength(1)
   })
 

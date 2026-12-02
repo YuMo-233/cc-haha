@@ -267,6 +267,63 @@ describe('queued prompt auto-send (#1988, #2002)', () => {
     expect(useChatStore.getState().sessions[QUEUE_SESSION]?.queuedMessagesPaused).toBeUndefined()
   })
 
+  it('resumeQueuedMessages keeps the banner when the turn is still busy', () => {
+    useChatStore.setState({
+      sessions: {
+        [QUEUE_SESSION]: sessionState({
+          chatState: 'streaming',
+          queuedUserMessages: [{ id: 'restored-1', content: 'from disk', displayContent: 'from disk', createdAt: 1 }],
+          queuedMessagesPaused: 'restored',
+        }),
+      },
+    })
+
+    useChatStore.getState().resumeQueuedMessages(QUEUE_SESSION)
+
+    expect(sentContents()).toEqual([])
+    expect(queuedContents()).toEqual(['from disk'])
+    expect(useChatStore.getState().sessions[QUEUE_SESSION]?.queuedMessagesPaused).toBe('restored')
+  })
+
+  it('releases the queue when a background task finishes without feeding the model', () => {
+    useChatStore.setState({
+      sessions: {
+        [QUEUE_SESSION]: sessionState({
+          chatState: 'idle',
+          backgroundAgentTasks: {
+            // A non-agent task that has just stopped: its result never reaches
+            // the model, so no later turn will ever re-check the queue.
+            'task-1': { id: 'task-1', status: 'running', taskType: 'bash' } as never,
+          },
+        }),
+      },
+    })
+    queue('behind the background task')
+    useChatStore.getState().flushQueuedUserMessages(QUEUE_SESSION)
+    expect(sentContents()).toEqual([])
+
+    useChatStore.getState().handleServerMessage(QUEUE_SESSION, {
+      type: 'system_notification',
+      subtype: 'task_notification',
+      data: { task_id: 'task-1', status: 'stopped', summary: 'done' },
+    } as never)
+
+    expect(sentContents()).toEqual(['behind the background task'])
+    expect(queuedContents()).toEqual([])
+  })
+
+  it('clearing the session wipes its persisted queue', () => {
+    queue('will be cleared')
+    expect(localStorage.getItem('cc-haha-queued-user-messages')).toContain('will be cleared')
+
+    useChatStore.getState().handleServerMessage(QUEUE_SESSION, {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+    } as never)
+
+    expect(localStorage.getItem('cc-haha-queued-user-messages') ?? '').not.toContain('will be cleared')
+  })
+
   it('discardQueuedMessages empties the queue and clears the pause', () => {
     useChatStore.setState({
       sessions: {

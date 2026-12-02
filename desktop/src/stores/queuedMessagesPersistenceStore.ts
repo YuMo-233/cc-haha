@@ -50,24 +50,34 @@ function getStorage(): PersistenceStorage | null {
  * an image with no `path`, the restored prompt could not be re-sent anyway. We
  * keep the path/name/mimeType so a file reference survives a restart intact.
  */
-function stripAttachment(attachment: AttachmentRef): AttachmentRef {
+function stripAttachment(attachment: AttachmentRef): AttachmentRef | null {
+  // A pasted screenshot arrives as base64 `data` with no `path`. That blob is
+  // dropped on purpose (quota), which leaves an attachment that can never be
+  // re-sent. Drop it here rather than restoring a prompt that looks queued but
+  // fires empty.
+  if (!attachment.path) return null
   const { data: _data, ...rest } = attachment
   return rest
 }
 
-function stripMessage(message: QueuedUserMessage): PersistedQueuedMessage {
+function stripMessage(message: QueuedUserMessage): PersistedQueuedMessage | null {
+  const attachments = message.attachments
+    ?.map(stripAttachment)
+    .filter((attachment): attachment is AttachmentRef => attachment !== null)
+  const displayAttachments = message.displayAttachments
+    ?.map(stripAttachment)
+    .filter((attachment): attachment is AttachmentRef => attachment !== null)
+  // Nothing restorable: an image-only prompt with no file path cannot be sent
+  // after a restart, so keep it out of the queue instead of sending empty.
+  if (!message.content.trim() && !attachments?.length) return null
   return {
     id: message.id,
     content: message.content,
     displayContent: message.displayContent,
     createdAt: message.createdAt,
     ...(message.sessionReferences?.length ? { sessionReferences: message.sessionReferences } : {}),
-    ...(message.attachments?.length
-      ? { attachments: message.attachments.map(stripAttachment) }
-      : {}),
-    ...(message.displayAttachments?.length
-      ? { displayAttachments: message.displayAttachments.map(stripAttachment) }
-      : {}),
+    ...(attachments?.length ? { attachments } : {}),
+    ...(displayAttachments?.length ? { displayAttachments } : {}),
   }
 }
 
@@ -75,12 +85,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
+function isAttachmentRef(value: unknown): value is AttachmentRef {
+  return isRecord(value) && typeof value.type === 'string' &&
+    (value.path === undefined || typeof value.path === 'string')
+}
+
+function isOptionalAttachmentList(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(isAttachmentRef))
+}
+
 function isPersistedMessage(value: unknown): value is PersistedQueuedMessage {
   if (!isRecord(value)) return false
   return typeof value.id === 'string' &&
     typeof value.content === 'string' &&
     typeof value.displayContent === 'string' &&
-    typeof value.createdAt === 'number'
+    typeof value.createdAt === 'number' &&
+    isOptionalAttachmentList(value.attachments) &&
+    isOptionalAttachmentList(value.displayAttachments)
 }
 
 function isPersistedEntry(value: unknown): value is PersistedQueueEntry {
@@ -151,12 +172,15 @@ export function persistSessionQueue(
   storage: PersistenceStorage | null = getStorage(),
 ): void {
   const map = readPersistedQueues(storage)
-  if (messages.length === 0) {
+  const persistedMessages = messages
+    .map(stripMessage)
+    .filter((message): message is PersistedQueuedMessage => message !== null)
+  if (persistedMessages.length === 0) {
     if (!(sessionId in map)) return
     delete map[sessionId]
   } else {
     map[sessionId] = {
-      messages: messages.map(stripMessage),
+      messages: persistedMessages,
       ...(paused !== undefined ? { paused } : {}),
       savedAt: Date.now(),
     }
