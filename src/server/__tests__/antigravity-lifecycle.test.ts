@@ -58,6 +58,9 @@ if (args[0] === 'acp' && args.includes('--login')) {
     process.stderr.write('Could not reach accounts.google.com\n')
     process.exit(1)
   }
+  // Record the delay this process committed to, so the test can wait until the
+  // first login process has actually read the slow state before rewriting it.
+  log({ loginSleepMs: state.loginDelayMs ?? 0 })
   if (state.loginDelayMs) {
     await new Promise(resolve => setTimeout(resolve, state.loginDelayMs))
   }
@@ -109,6 +112,22 @@ if (args[0] === 'acp') {
     if (rpc.method === 'session/new') {
       if (state.sessionNewDelayMs) {
         await new Promise(resolve => setTimeout(resolve, state.sessionNewDelayMs))
+      }
+      // Hold the reply until the test drops a release file. The state snapshot
+      // was captured when this frame arrived, so even if a concurrent logout flips
+      // signedIn on disk, this in-flight discovery still replies as a success and
+      // exercises the captured-an-old-epoch-but-finished-after-logout path.
+      if (state.sessionNewGate) {
+        const gateFile = join(dir, 'release-session-new')
+        const gateDeadline = Date.now() + 10000
+        let released = false
+        while (Date.now() < gateDeadline) {
+          try { readFileSync(gateFile); released = true; break } catch { await new Promise(resolve => setTimeout(resolve, 20)) }
+        }
+        if (!released) {
+          process.stderr.write('session/new gate timed out without a release file\n')
+          process.exit(3)
+        }
       }
       if (!state.signedIn) {
         send({ id: rpc.id, error: { code: -32000, message: 'Sign in required' } })
@@ -165,6 +184,33 @@ async function installFakeAgy(
   await writeFile(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, 'utf8')
   await chmod(wrapperPath, 0o755)
   return { binDir, stateFile, logFile }
+}
+
+/**
+ * Wait until the fake `agy` has actually logged an event. Replaces fixed sleeps so
+ * race-sensitive tests only advance once the child process has really reached the
+ * step we care about (which is when the discovery/login captured its epoch/generation).
+ */
+type FakeAgyLogEntry = { argv?: string[]; rpcMethod?: string; loginSleepMs?: number }
+
+async function waitForLogEntry(
+  logFile: string,
+  predicate: (entry: FakeAgyLogEntry) => boolean,
+  { timeoutMs = 15_000, stepMs = 25 }: { timeoutMs?: number; stepMs?: number } = {},
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    let entries: FakeAgyLogEntry[] = []
+    try {
+      const raw = (await readFile(logFile, 'utf8')).trim()
+      entries = raw ? raw.split('\n').map(line => JSON.parse(line)) : []
+    } catch {
+      entries = []
+    }
+    if (entries.some(predicate)) return
+    await new Promise(resolve => setTimeout(resolve, stepMs))
+  }
+  throw new Error(`fake agy did not reach the expected step within ${timeoutMs}ms`)
 }
 
 describe('Antigravity CLI update, login, and logout lifecycle', () => {
@@ -416,30 +462,44 @@ describe('Antigravity CLI update, login, and logout lifecycle', () => {
     }
 
     // Verify overlapping startAntigravityLogin supersedes earlier slow startup cleanly
-    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginDelayMs: 250 }), 'utf8')
+    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginDelayMs: 2000 }), 'utf8')
     const firstStart = startAntigravityLogin()
-    await new Promise(resolve => setTimeout(resolve, 40))
+    // Attach the rejection expectation up front so the inevitable "superseded"
+    // rejection is handled the moment it lands instead of surfacing as an
+    // unhandled rejection while the second login is starting.
+    const superseded = expect(firstStart).rejects.toThrow(/superseded/i)
+    // Wait until the first login subprocess has actually read the slow state and
+    // committed to its 250ms delay. Waiting on argv alone races readState(): the
+    // rewrite below could land before the child reads the file and erase the delay.
+    await waitForLogEntry(fake.logFile, entry => entry.loginSleepMs === 2000)
     await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginDelayMs: 0 }), 'utf8')
     const secondStart = await startAntigravityLogin()
-    await expect(firstStart).rejects.toThrow(/superseded/i)
+    await superseded
 
     const completed = await completeAntigravityLogin(secondStart.flowId, '4%2F0EncodedCode==')
     expect(completed.antigravity.status).toBe('ready')
-  })
+  }, 20_000)
 
   test('in-flight discovery started before logout cannot overwrite signed-out state back to ready', async () => {
     const fake = await installFakeAgy(sandboxDir, { version: '1.5.20', signedIn: true })
     process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
-    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: true, sessionNewDelayMs: 250 }), 'utf8')
+    // Make discovery park inside session/new until we explicitly release it, so its
+    // success reply is guaranteed to land *after* logout has invalidated the status
+    // epoch (logout bumps the epoch only after its RPC and subprocess exit finish).
+    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: true, sessionNewGate: true }), 'utf8')
 
     const slowDiscover = discoverAntigravity()
-    await new Promise(resolve => setTimeout(resolve, 40))
-    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: true, sessionNewDelayMs: 0 }), 'utf8')
+    await waitForLogEntry(fake.logFile, entry => entry.rpcMethod === 'session/new')
 
+    // Discovery captured its epoch before logout and is now parked. Sign out fully,
+    // which invalidates the status cache (bumping statusEpoch) before we resume.
     const loggedOut = await logoutAntigravity()
     expect(loggedOut.status).toBe('login_required')
 
+    // Release the parked discovery. It captured the stale epoch, so its success
+    // path must not write `ready` over the signed-out state.
+    await writeFile(join(fake.binDir, 'release-session-new'), '1', 'utf8')
     const afterSlow = await slowDiscover
     expect(afterSlow.status).toBe('login_required')
-  })
+  }, 20_000)
 })
