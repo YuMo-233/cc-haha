@@ -9,6 +9,7 @@ import type { RefObject } from 'react'
 import { ArrowLeft, Folder, GitBranch, GitFork, History, Target, MessageCircleQuestion, TriangleAlert } from 'lucide-react'
 import { IconButton } from '@/components/ui/IconButton'
 import { openSideChat } from '@/lib/workspace/openSideChat'
+import { workspaceOpen } from '@/lib/workspace/openTarget'
 import {
   SCHEDULED_TAB_ID,
   SETTINGS_TAB_ID,
@@ -19,7 +20,9 @@ import {
   type TabType,
 } from '../stores/tabStore'
 import { useSessionStore } from '../stores/sessionStore'
+import { useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
 import { useChatStore } from '../stores/chatStore'
+import { ANTIGRAVITY_ACP_PROVIDER_ID } from '../constants/antigravityAcp'
 import { useCLITaskStore } from '../stores/cliTaskStore'
 import { teamTaskWindowsForSnapshot, useTeamStore } from '../stores/teamStore'
 import { interruptedTeamNameOf, useTeamPlanStore } from '../stores/teamPlanStore'
@@ -36,7 +39,7 @@ import { Tooltip } from '@/components/ui/Tooltip'
 import { BrandSeal } from '@/components/composite/BrandSeal'
 import { NewSessionStarter } from '@/components/layout/NewSessionStarter'
 import { getSessionProjectKey, getSessionWorkspaceLabel } from '@/components/layout/sidebarTaskGroups'
-import { resolveProjectDisplayName } from '../stores/projectDisplayNameStore'
+import { resolveProjectDisplayName, useProjectDisplayNameRevision } from '../stores/projectDisplayNameStore'
 import { MessageList } from '../components/chat/MessageList'
 import { ChatInput } from '../components/chat/ChatInput'
 import { TrajectoryViewSwitch } from '../components/trajectory/TrajectoryViewSwitch'
@@ -48,17 +51,15 @@ import {
   type SessionHeaderMetaItem,
 } from '@/components/chat/SessionChatSurface'
 import { getWorktreeDisplayName, WorktreeDetails } from '../components/chat/WorktreeDetails'
-import {
-  WorkspaceSurface,
-  useWorkspaceBrowserEventBridge,
-} from '../components/workbench/WorkspaceSurface'
+import { WorkspaceSurface } from '../components/workbench/WorkspaceSurface'
 import { AgentTeamsStrip } from '../components/agentTeams/AgentTeamsSummary'
-import { endedBeforeAnyMemberJoined, snapshotWithHistoricalMembers } from '../components/agentTeams/agentTeamsModel'
+import { endedBeforeAnyMemberJoined, getWorkbenchPhase, snapshotWithHistoricalMembers } from '../components/agentTeams/agentTeamsModel'
+import { isAntigravitySwarmPaused } from '../lib/teamRunning'
 import {
   SessionActivityPanel,
   type OpenSubagentPayload,
 } from '../components/activity/SessionActivityPanel'
-import { getMainSessionActivityModel, hasVisibleSessionActivity } from '../components/activity/sessionActivityModel'
+import { getMainSessionActivityModel, hasVisibleSessionActivity, type ActivityRow } from '../components/activity/sessionActivityModel'
 import { runsForSession, useWorkflowStore } from '../stores/workflowStore'
 import type { SessionListItem } from '../types/session'
 import type { ActiveGoalState, TokenUsage } from '../types/chat'
@@ -152,11 +153,11 @@ function ActiveGoalStrip({
     <div
       data-testid="active-goal-strip"
       className={[
-        'mt-2 flex max-w-full items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--color-memory-border)] bg-[var(--color-memory-surface)] px-2.5 py-1.5',
+        'v6c-glass-card mt-2 flex max-w-full items-center gap-2 rounded-[var(--radius-control)] border border-[var(--color-memory-border)] bg-[var(--color-memory-surface)] px-2.5 py-1.5',
         compact ? 'text-[11px]' : 'text-[12px]',
       ].join(' ')}
     >
-      <Target size={compact ? 13 : 14} className="shrink-0 text-[var(--color-memory-accent)]" strokeWidth={2.25} aria-hidden="true" />
+      <Target size={compact ? 13 : 14} className="shrink-0 text-[var(--color-memory-accent)]" strokeWidth={1.75} aria-hidden="true" />
       <span className="shrink-0 font-semibold text-[var(--color-text-primary)]">
         {t('chat.activeGoal.title')}
       </span>
@@ -286,7 +287,7 @@ function WorkspaceResizeHandle({ panelRef, active }: { panelRef: RefObject<HTMLE
         const next = measured.width + (event.key === 'ArrowLeft' ? WORKSPACE_RESIZE_STEP : -WORKSPACE_RESIZE_STEP)
         setWidth(constrainWorkspaceSideWidth(next, measured.bounds))
       }}
-      className="relative z-10 w-px shrink-0 touch-none cursor-col-resize bg-[var(--color-border)] outline-none transition-colors hover:bg-[var(--color-border-focus)] focus-visible:bg-[var(--color-border-focus)]"
+      className="relative z-[var(--z-raised)] w-px shrink-0 touch-none cursor-col-resize bg-[var(--color-border)] outline-none transition-colors hover:bg-[var(--color-border-focus)] focus-visible:bg-[var(--color-border-focus)]"
     >
       <div aria-hidden="true" className="absolute -inset-x-1 inset-y-0" />
     </div>
@@ -374,6 +375,7 @@ function TerminalResizeHandle() {
 }
 
 export function ActiveSession({ sessionId, active = true }: { sessionId?: string; active?: boolean } = {}) {
+  useProjectDisplayNameRevision()
   const isMobileLayout = useMobileViewport() && !isDesktopRuntime()
   const workbenchPanelRef = useRef<HTMLElement>(null)
   const selectedTabId = useTabStore((s) => s.activeTabId)
@@ -409,6 +411,8 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   const stoppingBackgroundTaskIds = sessionState?.stoppingBackgroundTaskIds
 
   const session = sessions.find((s) => s.id === activeTabId)
+  const runtimeProviderId = useSessionRuntimeStore((s) => activeTabId ? s.selections[activeTabId]?.providerId : undefined)
+  const isAntigravity = runtimeProviderId === ANTIGRAVITY_ACP_PROVIDER_ID || session?.runtimeProviderId === ANTIGRAVITY_ACP_PROVIDER_ID
   const isLean = session?.agentProfile === 'lean'
   const sessionMessageCount = Math.max(
     sessionState?.messages.length ?? 0,
@@ -484,9 +488,6 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     void useWorkspaceContentStore.getState().loadStatus(activeTabId)
   }, [activeTabId, activeTabType])
 
-  // Subscribed once for the app, not per task: the owner of each event is
-  // resolved from the page id, so a background task's pages keep reporting.
-  useWorkspaceBrowserEventBridge(active && !isMobileLayout)
   useWorkspaceFocusReturn(active && workspaceEnabled ? activeTabId : null)
   useWorkspaceShortcuts({
     sessionId: activeTabId,
@@ -506,6 +507,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     void fetchSessionTasks(activeTabId)
 
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void fetchSessionTasks(activeTabId)
     }, TASK_POLL_INTERVAL_MS)
 
@@ -700,6 +702,13 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     if (!activeTabId) return
     stopBackgroundTask(activeTabId, taskId)
   }, [activeTabId, stopBackgroundTask])
+  const handleOpenBackgroundTaskOutput = useCallback((row: ActivityRow) => {
+    if (!activeTabId || !row.taskId) return
+    workspaceOpen.backgroundTask(activeTabId, row.taskId, {
+      title: row.label,
+      toolUseId: row.toolUseId,
+    })
+  }, [activeTabId])
 
   const lastUpdated = useMemo(() => {
     if (!session?.modifiedAt) return ''
@@ -725,6 +734,8 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   const showNewSessionStarter = isEmpty && !showRightPanel && !compactEmptyHero && !isMobileLayout
   // Where the session runs, first: the project by the name the sidebar shows,
   // then the branch git reports for it (「素」 su-01: folder · branch · …).
+  const headerProjectRoot = session ? getSessionProjectKey(session) : null
+  const headerProjectAlias = headerProjectRoot ? resolveProjectDisplayName(headerProjectRoot) : null
   const headerProjectLabel = session && (session.projectRoot || session.workDir)
     ? getSessionWorkspaceLabel(session, resolveProjectDisplayName)
     : null
@@ -739,7 +750,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
               className="flex max-w-[160px] shrink-0 items-center gap-1"
               title={session?.workDir ?? undefined}
             >
-              <Folder size={12} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+              <Folder size={12} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
               <span className="min-w-0 truncate">{headerProjectLabel}</span>
             </span>
           ),
@@ -751,10 +762,10 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
           content: (
             <span
               data-testid="session-header-branch"
-              className="flex max-w-[160px] shrink-0 items-center gap-1"
+              className="flex min-w-0 max-w-[260px] shrink items-center gap-1"
               title={headerBranch}
             >
-              <GitBranch size={12} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+              <GitBranch size={12} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
               <span className="min-w-0 truncate">{headerBranch}</span>
             </span>
           ),
@@ -777,14 +788,20 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
           content: (
             <Tooltip
               placement="bottom-start"
-              content={<WorktreeDetails name={worktreeName} path={worktreePath} />}
+              content={
+                <WorktreeDetails
+                  name={worktreeName}
+                  path={worktreePath}
+                  projectRoot={headerProjectAlias ? headerProjectRoot : null}
+                />
+              }
             >
               <span
                 data-testid="session-worktree-indicator"
                 tabIndex={0}
                 className="flex min-w-0 max-w-[260px] shrink cursor-help items-center gap-1 rounded-[var(--radius-xs)] text-[var(--color-text-secondary)] outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
               >
-                <GitFork size={12} strokeWidth={2} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+                <GitFork size={12} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
                 <span className="shrink-0 capitalize">{t('sidebar.worktree')}:</span>
                 <span className="min-w-0 truncate font-medium">{worktreeName}</span>
               </span>
@@ -844,6 +861,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
           open={isActivityPanelOpen}
           onClose={() => closeActivityPanel(activeTabId)}
           onOpenSubagent={handleOpenSubagentRun}
+          onOpenBackgroundTaskOutput={handleOpenBackgroundTaskOutput}
           onClearFinishedBackgroundTasks={handleClearFinishedBackgroundTasks}
           onOpenMember={handleOpenTeamMember}
           onStopBackgroundTask={handleStopBackgroundTask}
@@ -890,13 +908,52 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
       ) : null}</>}
     >
           {/*
-            Mobile has no session header, so its side-chat entry lives here. A
-            blank session has nothing for a side chat to fork, so it gets none.
+            Mobile has no session header, so workspace warnings and the
+            side-chat entry live here. A blank session has nothing to warn about
+            or fork, so it gets neither.
           */}
-          {isMobileLayout && !isEmpty && !isLean && (
-            <div className="flex justify-end px-4 py-2">
-              <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
-                pressed={sideChatOpen} onClick={() => void openSideChat(activeTabId)} />
+          {isMobileLayout && !isEmpty && (
+            (session && getSessionWorkspaceState(session) !== 'available') || !isLean
+          ) && (
+            <div
+              data-testid="mobile-session-subbar"
+              className={`flex shrink-0 items-center gap-2 px-3 py-1.5 ${
+                session && getSessionWorkspaceState(session) !== 'available'
+                  ? 'justify-between border-b border-[var(--color-border)]'
+                  : 'justify-end'
+              }`}
+            >
+              {session && getSessionWorkspaceState(session) !== 'available' && (
+                <div
+                  data-testid="mobile-workspace-unavailable-banner"
+                  role="status"
+                  className={`inline-flex min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-control)] px-3 py-1.5 text-[12px] ${
+                    getSessionWorkspaceState(session) === 'worktree_removed'
+                      ? 'bg-[var(--color-surface-container)] text-[var(--color-text-secondary)]'
+                      : 'bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
+                  }`}
+                >
+                  {getSessionWorkspaceState(session) === 'worktree_removed'
+                    ? <History size={14} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+                    : <TriangleAlert size={14} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />}
+                  <span className="truncate">
+                    {getSessionWorkspaceState(session) === 'worktree_removed'
+                      ? t('session.worktreeRemoved', { dir: session.projectRoot || '' })
+                      : t('session.workspaceUnavailable', { dir: session.workDir || 'directory no longer exists' })}
+                  </span>
+                </div>
+              )}
+              {!isLean && (
+                <IconButton
+                  icon={<MessageCircleQuestion size={20} strokeWidth={1.75} aria-hidden="true" />}
+                  label={t('sideChat.title')}
+                  size="2xl"
+                  tone="secondary"
+                  className="shrink-0 rounded-[var(--radius-control)]! v6c-pressable"
+                  pressed={sideChatOpen}
+                  onClick={() => void openSideChat(activeTabId)}
+                />
+              )}
             </div>
           )}
           {isEmpty ? (
@@ -921,8 +978,8 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                     ? t('empty.heroTitle', { project: emptyHeroProject })
                     : t('empty.heroTitleNoProject')}
                 </h1>
-                <p className="text-[14px] text-[var(--color-text-tertiary)]">
-                  {t('empty.heroSubtitle')}
+                <p className="text-[14px] leading-6 text-[var(--color-text-tertiary)]">
+                  {t(isAntigravity ? 'empty.heroSubtitleAntigravity' : 'empty.heroSubtitle')}
                 </p>
               </div>
             </div>
@@ -941,7 +998,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   </>}
                 >
                   {session && getSessionWorkspaceState(session) !== 'available' && (
-                    <div className={`mt-2 inline-flex max-w-full items-center gap-2 rounded-[var(--radius-md)] px-3 py-1.5 text-[12px] ${
+                    <div className={`mt-2 inline-flex max-w-full items-center gap-2 rounded-[var(--radius-control)] px-3 py-1.5 text-[12px] ${
                       getSessionWorkspaceState(session) === 'worktree_removed'
                         ? 'bg-[var(--color-surface-container)] text-[var(--color-text-secondary)]'
                         : 'bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
@@ -965,10 +1022,22 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                     <AgentTeamsStrip
                       snapshot={agentTeamsSnapshot}
                       compact={showRightPanel}
-                      phaseOverride={!agentTeamsSnapshot.deletedAt && interruptedTeamName === agentTeamsSnapshot.team.name ? 'interrupted' : undefined}
+                      phaseOverride={
+                        !agentTeamsSnapshot.deletedAt && (
+                          interruptedTeamName === agentTeamsSnapshot.team.name ||
+                          (isAntigravitySwarmPaused(agentTeamsSnapshot) && (
+                            getWorkbenchPhase(agentTeamsSnapshot) === 'running' ||
+                            getWorkbenchPhase(agentTeamsSnapshot) === 'forming'
+                          ))
+                        )
+                          ? 'interrupted'
+                          : undefined
+                      }
                       onOpen={() => useTabStore.getState().openTeamWorkbenchTab(
                         activeTabId,
-                        agentTeamsSnapshot.team.name,
+                        agentTeamsSnapshot.team.name.startsWith('agy-swarm-') && agentTeamsSnapshot.team.description
+                          ? agentTeamsSnapshot.team.description
+                          : agentTeamsSnapshot.team.name,
                       )}
                     />
                   ) : null}
@@ -1013,6 +1082,10 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
               open={isActivityPanelOpen}
               onClose={() => closeActivityPanel(activeTabId)}
               onOpenSubagent={handleOpenSubagentRun}
+              onOpenBackgroundTaskOutput={(row) => {
+                closeActivityPanel(activeTabId)
+                handleOpenBackgroundTaskOutput(row)
+              }}
               onClearFinishedBackgroundTasks={handleClearFinishedBackgroundTasks}
               onOpenMember={handleOpenTeamMember}
               onStopBackgroundTask={handleStopBackgroundTask}

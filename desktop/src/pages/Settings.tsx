@@ -6,6 +6,7 @@ import {
   Bot,
   Box,
   ChartNoAxesColumn,
+  Globe,
   HeartPulse,
   Info,
   MessageSquare,
@@ -31,6 +32,7 @@ import { SkillDetail } from '../components/skills/SkillDetail'
 import { usePluginStore } from '../stores/pluginStore'
 import { PluginList } from '../components/plugins/PluginList'
 import { PluginDetail } from '../components/plugins/PluginDetail'
+import { BrowserUseSettings } from './BrowserUseSettings'
 import { ComputerUseSettings } from './ComputerUseSettings'
 import { McpSettings } from './McpSettings'
 import { TerminalSettings } from './TerminalSettings'
@@ -70,7 +72,8 @@ const SETTINGS_NAV: SettingsNavEntry[] = [
   { tab: 'memory', icon: BookOpen, label: 'settings.tab.memory', keywords: ['claude.md', 'memory', 'context', '记忆'] },
   { tab: 'plugins', icon: Puzzle, label: 'settings.tab.plugins', keywords: ['plugin', 'extension', 'hook', '插件', '扩展'] },
   { tab: 'pets', icon: PawPrint, label: 'settings.tab.pets', keywords: ['pet', 'desktop', 'mascot', '桌宠', '宠物'] },
-  { tab: 'computerUse', icon: MousePointer2, label: 'settings.tab.computerUse', keywords: ['screen', 'accessibility', 'mouse', 'keyboard', 'control', '电脑', '操控', '权限'] },
+  { tab: 'browserUse', icon: Globe, label: 'settings.tab.browserUse', keywords: ['browser', 'chrome', 'edge', 'brave', 'cdp', 'web', 'automation', '浏览器', '网页', '操控'] },
+  { tab: 'computerUse', icon: MousePointer2, label: 'settings.tab.computerUse', keywords: ['computer use', 'screen', 'accessibility', 'mouse', 'keyboard', 'control', '操作', '电脑', '操控', '权限'] },
   { tab: 'activity', icon: ChartNoAxesColumn, label: 'settings.tab.activity', keywords: ['token', 'usage', 'cost', 'heatmap', 'stats', 'chart', '用量', '统计', '账单'] },
   { tab: 'diagnostics', icon: HeartPulse, label: 'settings.tab.diagnostics', keywords: ['log', 'doctor', 'health', 'debug', 'repair', '诊断', '日志', '修复'] },
 ]
@@ -247,7 +250,7 @@ export function DesktopSettings() {
             700px cap left explorer-style panes (memory, skills) cramped in the
             middle of an empty page. One width for every pane, so switching
             panes never moves the header. */}
-        <div ref={contentRef} className="scrollbar-autohide flex-1 min-w-0 overflow-y-auto [scrollbar-gutter:stable]">
+        <div ref={contentRef} className="v6c-main-canvas scrollbar-autohide flex-1 min-w-0 overflow-y-auto [scrollbar-gutter:stable]">
           <div data-testid="settings-page-frame" className="mx-auto w-full max-w-[1120px] px-10 pt-9 pb-[72px]">
             {activeTab === 'providers' && <ProviderSettings />}
             {activeTab === 'activity' && <ActivitySettings />}
@@ -262,6 +265,7 @@ export function DesktopSettings() {
             {activeTab === 'memory' && <MemorySettings />}
             {activeTab === 'plugins' && <PluginSettings />}
             {activeTab === 'pets' && <PetSettings />}
+            {activeTab === 'browserUse' && <BrowserUseSettings />}
             {activeTab === 'computerUse' && <ComputerUseSettings />}
             {activeTab === 'diagnostics' && <DiagnosticsSettings />}
             {activeTab === 'about' && <AboutSettings />}
@@ -290,9 +294,9 @@ function TabButton({ icon: Icon, label, active, onClick }: { icon: LucideIcon; l
       type="button"
       onClick={onClick}
       aria-current={active ? 'page' : undefined}
-      className={`flex h-[30px] w-full shrink-0 items-center gap-2.5 rounded-[var(--radius-sm)] border px-2.5 text-left text-[13px] transition-[background-color,color,border-color,box-shadow] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+      className={`flex h-[30px] w-full shrink-0 items-center gap-2.5 rounded-[var(--radius-control)] border pl-3 pr-2.5 text-left text-[13px] transition-[background-color,color,border-color,box-shadow] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
         active
-          ? 'border-[var(--color-border)] bg-[var(--color-surface-selected)] font-medium text-[var(--color-text-primary)] shadow-[var(--bevel-surface-rest)]'
+          ? 'v6c-active-bar v6c-raised border-transparent font-medium text-[var(--color-text-primary)]'
           : 'border-transparent text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]'
       }`}
     >

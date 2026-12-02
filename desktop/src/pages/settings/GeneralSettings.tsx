@@ -53,6 +53,7 @@ import { LeanModeSettings } from './LeanModeSettings'
 import { CyberRiskInstructionSettings } from './CyberRiskInstructionSettings'
 import { PreventSleepSettings } from './PreventSleepSettings'
 import { IdlePowerSettings } from './IdlePowerSettings'
+import { UsageWidgetSettings } from './UsageWidgetSettings'
 import { SettingsHelpTopic } from './SettingsHelpTopic'
 
 /**
@@ -896,7 +897,7 @@ export function GeneralSettings() {
                 setUiZoomDraft(UI_ZOOM_DEFAULT)
                 setUiZoom(UI_ZOOM_DEFAULT)
               }}
-              icon={<RotateCw size={12} strokeWidth={2} aria-hidden="true" />}
+              icon={<RotateCw size={12} strokeWidth={1.75} aria-hidden="true" />}
             >
               100%
             </Button>
@@ -1126,9 +1127,9 @@ export function GeneralSettings() {
             footer={(
               <div className="space-y-1.5 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge size="sm">{outputStyleScopeLabel}</Badge>
+                  <Badge size="sm" pill={false}>{outputStyleScopeLabel}</Badge>
                   {selectedOutputStyle && (
-                    <Badge size="sm">{getOutputStyleSourceLabel(selectedOutputStyle.source, t)}</Badge>
+                    <Badge size="sm" pill={false}>{getOutputStyleSourceLabel(selectedOutputStyle.source, t)}</Badge>
                   )}
                   <span className="min-w-0">{outputStyleScopeHint}</span>
                 </div>
@@ -1341,6 +1342,7 @@ export function GeneralSettings() {
         </SettingsGroup>
       </SettingsSection>
 
+      <UsageWidgetSettings />
       <PreventSleepSettings />
       <IdlePowerSettings />
 

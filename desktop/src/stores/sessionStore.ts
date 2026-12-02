@@ -3,7 +3,7 @@ import {
   sessionsApi,
   type BatchDeleteSessionsResponse,
   type BranchSessionResponse,
-  type CreateSessionRepositoryOptions,
+  type CreateSessionRequest,
   type ProjectSessionHistoryParams,
   type ProjectSessionHistoryResponse,
 } from '../api/sessions'
@@ -11,7 +11,7 @@ import { ApiError } from '../api/client'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
-import type { AgentProfile, LocalIndexStatus, SessionListItem } from '../types/session'
+import type { LocalIndexStatus, SessionListItem } from '../types/session'
 import type { PermissionMode } from '../types/settings'
 import type { RuntimeSelection } from '../types/runtime'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
@@ -33,11 +33,7 @@ export type ProjectHistoryState = {
 }
 type RecentProjectBoundary = { beforeModifiedAt: string; beforeId: string }
 
-type CreateSessionOptions = {
-  agentProfile?: AgentProfile
-  repository?: CreateSessionRepositoryOptions
-  permissionMode?: PermissionMode
-}
+type CreateSessionOptions = Omit<CreateSessionRequest, 'workDir'>
 
 type BranchSessionResult = Pick<BranchSessionResponse, 'sessionId' | 'title' | 'workDir'>
 
@@ -336,9 +332,14 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       ...(options?.agentProfile ? { agentProfile: options.agentProfile } : {}),
       ...(options?.repository ? { repository: options.repository } : {}),
       ...(requestedPermissionMode ? { permissionMode: requestedPermissionMode } : {}),
+      ...(options?.launchProviderId ? { launchProviderId: options.launchProviderId } : {}),
+      ...(options?.providerId ? { providerId: options.providerId } : {}),
+      ...(options?.modelId ? { modelId: options.modelId } : {}),
+      ...(options?.effortLevel ? { effortLevel: options.effortLevel } : {}),
     })
     invalidateRecentProjectsCache()
     const now = new Date().toISOString()
+    const launchProviderId = options?.launchProviderId ?? options?.providerId
     const optimisticSession: SessionListItem = {
       id,
       title: 'New Session',
@@ -351,6 +352,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       workDirExists: true,
       permissionMode: requestedPermissionMode,
       agentProfile: options?.agentProfile ?? 'standard',
+      ...(launchProviderId ? { runtimeProviderId: launchProviderId } : {}),
+      ...(options?.modelId ? { runtimeModelId: options.modelId } : {}),
     }
 
     pendingCreatedSessionIds.add(id)
@@ -372,20 +375,39 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     })
     invalidateRecentProjectsCache()
     const sourceSession = get().sessions.find((session) => session.id === sourceSessionId)
+    const sourceRuntimeSelection = useSessionRuntimeStore.getState().selections[sourceSessionId]
     const now = new Date().toISOString()
+    const runtimeProviderId =
+      result.runtimeProviderId !== undefined
+        ? result.runtimeProviderId
+        : sourceRuntimeSelection?.providerId !== undefined
+          ? sourceRuntimeSelection.providerId
+          : sourceSession?.runtimeProviderId
+    const runtimeModelId =
+      result.runtimeModelId ?? sourceRuntimeSelection?.modelId ?? sourceSession?.runtimeModelId
+    const effortLevel =
+      result.effortLevel ?? sourceRuntimeSelection?.effortLevel ?? sourceSession?.effortLevel
+    const permissionMode = result.permissionMode ?? sourceSession?.permissionMode
     const optimisticSession: SessionListItem = {
       id: result.sessionId,
       title: result.title || 'New Session',
       createdAt: now,
       modifiedAt: now,
-      messageCount: 0,
+      messageCount: typeof result.messageCount === 'number' && result.messageCount > 0
+        ? result.messageCount
+        : Math.max(1, sourceSession?.messageCount ?? 1),
       projectPath: sourceSession?.projectPath ?? '',
       projectRoot: sourceSession?.projectRoot ?? sourceSession?.workDir ?? result.workDir ?? null,
       workDir: result.workDir ?? sourceSession?.workDir ?? null,
       workDirExists: true,
+      ...(permissionMode ? { permissionMode } : {}),
+      ...(runtimeProviderId !== undefined ? { runtimeProviderId } : {}),
+      ...(runtimeModelId ? { runtimeModelId } : {}),
+      ...(effortLevel ? { effortLevel } : {}),
     }
 
     pendingCreatedSessionIds.add(result.sessionId)
+    useSessionRuntimeStore.getState().syncFromSessions([optimisticSession])
     set((state) => ({
       sessions: state.sessions.some((session) => session.id === result.sessionId)
         ? state.sessions.map((session) =>

@@ -22,9 +22,11 @@ import { sendsQueuedMessagesAtOnce } from './queueSendPreferenceStore'
 import { reconcileRuntimeSelection, resolveActiveProviderRuntimeSelection } from '../lib/runtimeSelection'
 import { useSettingsStore } from './settingsStore'
 import { useUIStore } from './uiStore'
+import { useBrowserUseStore } from './browserUseStore'
 import { ASK_USER_QUESTION_CLARIFY_MESSAGE } from '../../../src/constants/messages'
 import { isModelReasoningEffort } from '../../../src/shared/modelReasoning'
 import { OPENAI_OFFICIAL_PROVIDER_ID } from '../constants/openaiOfficialProvider'
+import { ANTIGRAVITY_ACP_DEFAULT_MODEL_ID, ANTIGRAVITY_ACP_PROVIDER_ID } from '../constants/antigravityAcp'
 import { useTabStore } from './tabStore'
 import { randomSpinnerVerb } from '../config/spinnerVerbs'
 import { notifyDesktop } from '../lib/desktopNotifications'
@@ -49,6 +51,7 @@ import type { ComposerAttachment } from '../lib/composerAttachments'
 import type { ComposerMention } from '../lib/composerMentions'
 import type { MessageEntry } from '../types/session'
 import { stripAgentTeamRequest } from '../lib/agentTeamRequest'
+import { stripBrowserUseRequest } from '../lib/browserUseRequest'
 import type { PermissionMode } from '../types/settings'
 import type { RuntimeSelection } from '../types/runtime'
 import type {
@@ -165,6 +168,10 @@ export type PendingPermission = {
   input: unknown
   description?: string
   displayName?: string
+  antigravityToolName?: string
+  subagentName?: string
+  supportsAllowAlways?: boolean
+  allowAlwaysLabel?: string
   planRuntimeSubmission?: {
     previousSelection?: RuntimeSelection
     stagedSelection?: RuntimeSelection
@@ -413,9 +420,13 @@ function hasPendingPermissionRequests(session: PerSessionState): boolean {
 }
 
 function isDelegatedPermissionRequest(
-  permission: Pick<PendingPermission, 'displayName'>,
+  permission: Pick<PendingPermission, 'displayName' | 'antigravityToolName' | 'subagentName'>,
 ): boolean {
-  return Boolean(permission.displayName?.trim())
+  if (permission.subagentName?.trim()) return true
+  const displayName = permission.displayName?.trim()
+  if (!displayName) return false
+  if (displayName === 'Antigravity') return false
+  return true
 }
 
 function hasOnlyDelegatedPendingPermissions(
@@ -525,6 +536,13 @@ export type AskUserQuestionDraft = {
 const pendingAttachmentPermissionStash = new Map<
   string,
   { permission: PendingPermission; restoreIdleAfterPermissions: boolean }
+>()
+
+// Rollback stash for optimistically appended mid-turn guided messages so a
+// non-fatal busy/unsupported rejection does not orphan bubbles or kill the turn.
+const pendingGuidedMessageStash = new Map<
+  string,
+  Array<{ messageId: string; queued: QueuedUserMessage }>
 >()
 
 type ChatStore = {
@@ -1246,12 +1264,54 @@ function markPendingToolUseMessagesStopped(messages: UIMessage[]): UIMessage[] {
   return changed ? stoppedMessages : messages
 }
 
-// Streaming throttle for content_delta. Buffers must be per-session because
-// multiple desktop tabs can stream at the same time.
+// Streaming throttle for content_delta and thinking deltas. Buffers must be
+// per-session because multiple desktop tabs can stream at the same time.
 const pendingDeltaBySession = new Map<string, string>()
 const flushTimerBySession = new Map<string, ReturnType<typeof setTimeout>>()
 const pendingToolInputDeltaBySession = new Map<string, string>()
 const toolInputFlushTimerBySession = new Map<string, ReturnType<typeof setTimeout>>()
+const pendingThinkingDeltaBySession = new Map<string, string>()
+const thinkingFlushTimerBySession = new Map<string, ReturnType<typeof setTimeout>>()
+
+function consumePendingThinkingDelta(sessionId: string): string {
+  const flushTimer = thinkingFlushTimerBySession.get(sessionId)
+  if (flushTimer) {
+    clearTimeout(flushTimer)
+    thinkingFlushTimerBySession.delete(sessionId)
+  }
+  const text = pendingThinkingDeltaBySession.get(sessionId) ?? ''
+  pendingThinkingDeltaBySession.delete(sessionId)
+  return text
+}
+
+function appendPendingThinkingDelta(sessionId: string, text: string): void {
+  pendingThinkingDeltaBySession.set(
+    sessionId,
+    `${pendingThinkingDeltaBySession.get(sessionId) ?? ''}${text}`,
+  )
+}
+
+function clearPendingThinkingDelta(sessionId: string): void {
+  const flushTimer = thinkingFlushTimerBySession.get(sessionId)
+  if (flushTimer) {
+    clearTimeout(flushTimer)
+    thinkingFlushTimerBySession.delete(sessionId)
+  }
+  pendingThinkingDeltaBySession.delete(sessionId)
+}
+
+function applyPendingThinkingDeltaToMessages(messages: UIMessage[], text: string): UIMessage[] {
+  if (!text) return messages
+  const lastIndex = findStreamMergeTargetIndex(messages)
+  const last = lastIndex >= 0 ? messages[lastIndex] : undefined
+  if (!last || last.type !== 'thinking') return messages
+  const updated = [...messages]
+  updated[lastIndex] = {
+    ...last,
+    content: joinThinkingContent(last.content, text, false),
+  }
+  return updated
+}
 
 function consumePendingDelta(sessionId: string): string {
   const flushTimer = flushTimerBySession.get(sessionId)
@@ -3675,6 +3735,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         // normal cold REST remains useful even while the socket is unavailable.
         clearPendingDelta(sessionId)
         clearPendingToolInputDelta(sessionId)
+        clearPendingThinkingDelta(sessionId)
         clearPendingTaskToolUseIds(sessionId)
         clearPendingToolParentUseIds(sessionId)
       }
@@ -3763,6 +3824,17 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     if (pendingDeltaBySession.has(sessionId)) {
       const text = consumePendingDelta(sessionId)
       set((s) => ({ sessions: updateSessionIn(s.sessions, sessionId, (sess) => ({ streamingText: sess.streamingText + text })) }))
+    }
+    if (pendingThinkingDeltaBySession.has(sessionId)) {
+      const thinkingText = consumePendingThinkingDelta(sessionId)
+      if (thinkingText) {
+        set((s) => ({
+          sessions: updateSessionIn(s.sessions, sessionId, (sess) => ({
+            messages: applyPendingThinkingDeltaToMessages(sess.messages, thinkingText),
+            streamingResponseChars: sess.streamingResponseChars + thinkingText.length,
+          })),
+        }))
+      }
     }
     clearPendingToolInputDelta(sessionId)
     clearPendingTaskToolUseIds(sessionId)
@@ -3856,13 +3928,15 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     historyPageControllers.delete(sessionId)
     set((s) => {
       const session = s.sessions[sessionId] ?? createDefaultSessionState()
+      const bufferedThinking = consumePendingThinkingDelta(sessionId)
       const bufferedDelta = consumePendingDelta(sessionId)
       const pendingAssistantText = `${session.streamingText}${bufferedDelta}`
       const now = Date.now()
 
+      const baseMessages = applyPendingThinkingDeltaToMessages(session.messages, bufferedThinking)
       const newMessages = pendingAssistantText.trim()
-        ? appendAssistantTextMessage(session.messages, pendingAssistantText, now)
-        : [...session.messages]
+        ? appendAssistantTextMessage(baseMessages, pendingAssistantText, now)
+        : [...baseMessages]
       if (!isDirectAgentSession && allTasksDone) {
         newMessages.push({
           id: nextId(),
@@ -3989,17 +4063,38 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       const reconciled = reconcileProviderRuntimeSelection(sessionId, selection)
       if (reconciled !== selection) get().setSessionRuntime(sessionId, selection)
     } else {
-      const providers = useProviderStore.getState()
-      const settings = useSettingsStore.getState()
-      const configuredDefault = resolveActiveProviderRuntimeSelection(
-        providers.activeId, settings.activeProviderName, providers.providers, settings.currentModel?.id,
-      )
-      if (configuredDefault) {
-        const defaultSelection = reconcileProviderRuntimeSelection(sessionId, {
-          ...configuredDefault, effortLevel: settings.effortLevel,
+      const knownSession = useSessionStore.getState().sessions.find((session) => session.id === sessionId)
+      if (knownSession?.runtimeProviderId === ANTIGRAVITY_ACP_PROVIDER_ID) {
+        const antigravity = useProviderStore.getState().antigravity
+        const modelId = knownSession.runtimeModelId
+          ?? antigravity?.currentModelId
+          ?? antigravity?.models[0]?.id
+          ?? ANTIGRAVITY_ACP_DEFAULT_MODEL_ID
+        const matchedModel = antigravity?.models.find((model) => model.id === modelId)
+        const supportedEfforts = matchedModel?.supportedReasoningEfforts
+        const rawEffort = knownSession.effortLevel ?? antigravity?.currentEffortLevel
+        const effortLevel = Array.isArray(supportedEfforts)
+          ? (rawEffort && supportedEfforts.includes(rawEffort) ? rawEffort : matchedModel?.defaultReasoningEffort)
+          : rawEffort
+        const antigravitySelection = reconcileProviderRuntimeSelection(sessionId, {
+          providerId: ANTIGRAVITY_ACP_PROVIDER_ID,
+          modelId,
+          ...(effortLevel ? { effortLevel } : {}),
         })
-        useSessionRuntimeStore.getState().setSelection(sessionId, defaultSelection)
-        get().setSessionRuntime(sessionId, defaultSelection)
+        useSessionRuntimeStore.getState().setSelection(sessionId, antigravitySelection)
+      } else {
+        const providers = useProviderStore.getState()
+        const settings = useSettingsStore.getState()
+        const configuredDefault = resolveActiveProviderRuntimeSelection(
+          providers.activeId, settings.activeProviderName, providers.providers, settings.currentModel?.id,
+        )
+        if (configuredDefault) {
+          const defaultSelection = reconcileProviderRuntimeSelection(sessionId, {
+            ...configuredDefault, effortLevel: settings.effortLevel,
+          })
+          useSessionRuntimeStore.getState().setSelection(sessionId, defaultSelection)
+          get().setSessionRuntime(sessionId, defaultSelection)
+        }
       }
     }
     wsManager.send(sessionId, outgoing)
@@ -4150,6 +4245,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     ) {
       void (sessionsApi as { stopChat?: (id: string) => Promise<unknown> }).stopChat?.(sessionId)?.catch(() => {})
     }
+    const bufferedThinking = consumePendingThinkingDelta(sessionId)
     const bufferedText = consumePendingDelta(sessionId)
     clearPendingToolInputDelta(sessionId)
     clearPendingTaskToolUseIds(sessionId)
@@ -4166,10 +4262,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           stoppingBackgroundTaskIds[task.taskId] = true
         }
       }
+      const messagesWithThinking = applyPendingThinkingDeltaToMessages(session.messages, bufferedThinking)
       const pendingAssistantText = `${session.streamingText}${bufferedText}`
       const messagesWithFlushedText = pendingAssistantText.trim()
-        ? appendAssistantTextMessage(session.messages, pendingAssistantText, Date.now())
-        : session.messages
+        ? appendAssistantTextMessage(messagesWithThinking, pendingAssistantText, Date.now())
+        : messagesWithThinking
       const stoppedMessages = pendingAssistantText.trim()
         ? [...messagesWithFlushedText, {
             id: nextId(),
@@ -5285,14 +5382,23 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     }
 
     const now = Date.now()
+    const optimisticMessageId = nextId()
+    let appendedOptimistic = false
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, (currentSession) => {
         const pendingText = `${currentSession.streamingText}${consumePendingDelta(sessionId)}`
         const baseMessages = pendingText.trim()
           ? appendAssistantTextMessage(currentSession.messages, pendingText, now)
           : currentSession.messages
+        const nextMessages = appendOptimisticQueuedUserMessage(
+          baseMessages,
+          queuedMessage,
+          now,
+          optimisticMessageId,
+        )
+        appendedOptimistic = nextMessages.length > baseMessages.length
         return {
-          messages: appendOptimisticQueuedUserMessage(baseMessages, queuedMessage, now),
+          messages: nextMessages,
           queuedUserMessages: (currentSession.queuedUserMessages ?? [])
             .filter((message) => message.id !== messageId),
           ...(pendingText.trim() ? { streamingText: '' } : {}),
@@ -5301,6 +5407,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         }
       }),
     }))
+    if (appendedOptimistic) {
+      const stash = pendingGuidedMessageStash.get(sessionId) ?? []
+      stash.push({ messageId: optimisticMessageId, queued: queuedMessage })
+      pendingGuidedMessageStash.set(sessionId, stash)
+    }
     persistQueueFromState(get, sessionId)
 
     wsManager.send(sessionId, outgoing)
@@ -5312,10 +5423,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     clearPendingTaskToolUseIds(sessionId)
     clearPendingToolParentUseIds(sessionId)
     clearPendingToolInputDelta(sessionId)
+    clearPendingThinkingDelta(sessionId)
     pendingOwnedTaskEvents.delete(sessionId)
     pendingAgentRunEvents.delete(sessionId)
     activeAgentStreamIdBySession.delete(sessionId)
     retiredAgentStreamIdsBySession.delete(sessionId)
+    pendingGuidedMessageStash.delete(sessionId)
     set((s) => ({ sessions: updateSessionIn(s.sessions, sessionId, () => ({
       messages: [],
       scheduledTaskTurn: undefined,
@@ -5487,6 +5600,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           // messages are merged back below while the turn remains running.
           consumePendingDelta(sessionId)
           clearPendingToolInputDelta(sessionId)
+          clearPendingThinkingDelta(sessionId)
           clearPendingTaskToolUseIds(sessionId)
           clearPendingToolParentUseIds(sessionId)
           update((current) => {
@@ -5580,14 +5694,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           break
         }
 
+        const bufferedThinking = consumePendingThinkingDelta(sessionId)
         const text = `${session.streamingText}${consumePendingDelta(sessionId)}`
         clearPendingToolInputDelta(sessionId)
         clearPendingTaskToolUseIds(sessionId)
         clearPendingToolParentUseIds(sessionId)
         if (session.elapsedTimer) clearInterval(session.elapsedTimer)
+        const messagesWithThinking = applyPendingThinkingDeltaToMessages(session.messages, bufferedThinking)
         const messagesWithText = text.trim()
-          ? appendAssistantTextMessage(session.messages, text, Date.now())
-          : session.messages
+          ? appendAssistantTextMessage(messagesWithThinking, text, Date.now())
+          : messagesWithThinking
         update(() => ({
           messages: markPendingToolUseMessagesStopped(messagesWithText),
           chatState: preserveDelegatedPermissions ? 'permission_pending' : 'idle',
@@ -5641,6 +5757,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         // retried, so its task bar change is no longer undoable.
         if (msg.attemptStart) taskBarBeforeAttemptBySession.delete(sessionId)
         update((session) => {
+          const bufferedThinking = (msg.state === 'idle' || msg.state === 'compacting' || msg.flushStream === true)
+            ? consumePendingThinkingDelta(sessionId)
+            : ''
           const pendingText = `${session.streamingText}${consumePendingDelta(sessionId)}`
           const hasPendingStreamText =
             session.chatState === 'streaming' && pendingText.trim().length > 0
@@ -5648,9 +5767,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           // streaming one markdown reply. Keep that turn intact so we do not
           // split formatting markers (for example backticks/strong markers)
           // across separate bubbles.
-          const preserveStreamingTurn = hasPendingStreamText && msg.state !== 'idle' && msg.state !== 'compacting'
-          const shouldFlush = hasPendingStreamText && (msg.state === 'idle' || msg.state === 'compacting')
-          let nextMessages = session.messages
+          const preserveStreamingTurn =
+            hasPendingStreamText && msg.state !== 'idle' && msg.state !== 'compacting' && msg.flushStream !== true
+          const shouldFlush =
+            hasPendingStreamText && (msg.state === 'idle' || msg.state === 'compacting' || msg.flushStream === true)
+          let nextMessages = applyPendingThinkingDeltaToMessages(session.messages, bufferedThinking)
           if (shouldFlush) {
             nextMessages = appendAssistantTextMessage(nextMessages, pendingText, Date.now())
           }
@@ -5686,7 +5807,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               : msg.verb && msg.verb !== 'Thinking'
                 ? msg.verb
                 : '',
-            ...(msg.state === 'idle' ? { activeThinkingId: null, awaitingStopIdle: false } : {}),
+            ...(msg.state === 'idle' ? { activeThinkingId: null, awaitingStopIdle: false } : msg.flushStream === true ? { activeThinkingId: null } : {}),
             ...(msg.state === 'idle' ? { apiRetry: null, streamingFallback: null } : {}),
             // Any new model activity makes the previous turn's prediction stale.
             ...(msg.state !== 'idle' && session.promptSuggestion ? { promptSuggestion: null } : {}),
@@ -5758,12 +5879,20 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         if (session.stopAllSubagentsRequested) {
           update(() => ({ stopAllSubagentsRequested: false }))
         }
+        const bufferedThinking = consumePendingThinkingDelta(sessionId)
         const pendingText = `${session.streamingText}${consumePendingDelta(sessionId)}`
-        if (msg.blockType !== 'text' && pendingText.trim()) {
-          update((s) => ({
-            messages: appendAssistantTextMessage(s.messages, pendingText, Date.now()),
-            streamingText: '',
-          }))
+        if (bufferedThinking || (msg.blockType !== 'text' && pendingText.trim())) {
+          update((s) => {
+            const withThinking = applyPendingThinkingDeltaToMessages(s.messages, bufferedThinking)
+            const nextMessages = msg.blockType !== 'text' && pendingText.trim()
+              ? appendAssistantTextMessage(withThinking, pendingText, Date.now())
+              : withThinking
+            return {
+              messages: nextMessages,
+              ...(bufferedThinking ? { streamingResponseChars: s.streamingResponseChars + bufferedThinking.length } : {}),
+              ...(msg.blockType !== 'text' && pendingText.trim() ? { streamingText: '' } : {}),
+            }
+          })
         }
         if (msg.blockType === 'text') {
           update((s) => ({
@@ -5842,6 +5971,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           const taskBarBeforeAttempt = taskBarBeforeAttemptBySession.get(sessionId)
           consumePendingDelta(sessionId)
           clearPendingToolInputDelta(sessionId)
+          clearPendingThinkingDelta(sessionId)
           clearPendingTaskToolUseIds(sessionId)
           clearPendingToolParentUseIds(sessionId)
           update((session) => {
@@ -5973,15 +6103,56 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         break
 
       case 'thinking': {
-        if (get().sessions[sessionId]?.awaitingStopIdle) break
+        const currentSession = get().sessions[sessionId]
+        if (!currentSession || currentSession.awaitingStopIdle) break
+        // Coalesce rapid streaming thinking deltas on a 50ms timer (mirroring
+        // `content_delta`) once the thinking block is already open. The opening
+        // chunk and `complete: true` blocks still commit synchronously so the
+        // live thinking indicator appears on the first token with zero latency.
+        if (
+          msg.complete !== true &&
+          currentSession.activeThinkingId &&
+          !currentSession.streamingText.trim() &&
+          !(pendingDeltaBySession.get(sessionId) ?? '').trim()
+        ) {
+          const lastIndex = findStreamMergeTargetIndex(currentSession.messages)
+          const last = lastIndex >= 0 ? currentSession.messages[lastIndex] : undefined
+          if (
+            last &&
+            last.type === 'thinking' &&
+            last.id === currentSession.activeThinkingId &&
+            !currentSession.messages.some((message) => message.type === 'thinking' && message.content === msg.text)
+          ) {
+            appendPendingThinkingDelta(sessionId, msg.text)
+            if (!thinkingFlushTimerBySession.has(sessionId)) {
+              const timer = setTimeout(() => {
+                const text = consumePendingThinkingDelta(sessionId)
+                if (!text) return
+                update((s) => {
+                  const updatedMessages = applyPendingThinkingDeltaToMessages(s.messages, text)
+                  if (updatedMessages === s.messages) return {}
+                  return {
+                    messages: updatedMessages,
+                    streamingResponseChars: s.streamingResponseChars + text.length,
+                  }
+                })
+              }, 50)
+              thinkingFlushTimerBySession.set(sessionId, timer)
+            }
+            ensureElapsedTimer()
+            break
+          }
+        }
         // 重放/空块都不该冒出一个新的「已思考」气泡，也不该把会话拖回 thinking 态
         // 或者启动计时器 —— 那正是"打开一个早就结束的会话，它自己开始输出"的观感。
         let skippedThinkingBlock = false
         update((s) => {
+          const bufferedThinking = consumePendingThinkingDelta(sessionId)
           const pendingText = `${s.streamingText}${consumePendingDelta(sessionId)}`
+          const withThinking = applyPendingThinkingDeltaToMessages(s.messages, bufferedThinking)
           const base = pendingText.trim()
-            ? appendAssistantTextMessage(s.messages, pendingText, Date.now())
-            : s.messages
+            ? appendAssistantTextMessage(withThinking, pendingText, Date.now())
+            : withThinking
           const lastIndex = findStreamMergeTargetIndex(base)
           const last = lastIndex >= 0 ? base[lastIndex] : undefined
           // 服务端两个 thinking 发射点都做了非空过滤，但 `&& delta.thinking` 是真值
@@ -5990,7 +6161,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           // 增量是正文的一部分，丢掉它会让实时内容和 transcript 对不上（#1476）。
           if (!msg.text.trim() && (msg.complete === true || last?.type !== 'thinking')) {
             skippedThinkingBlock = true
-            return { messages: base, streamingText: '' }
+            return {
+              messages: base,
+              streamingText: '',
+              ...(bufferedThinking ? { streamingResponseChars: s.streamingResponseChars + bufferedThinking.length } : {}),
+            }
           }
           // 真正的重放源已在服务端按 uuid 挡掉（conversationService.isReplayedSdkMessage）。
           // 这里再兜一道：thinking 没有 transcriptMessageId 之类的身份，任何漏网的
@@ -5998,7 +6173,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           // 不会命中；命中的必然是被整块重发的同一段思考。
           if (base.some((message) => message.type === 'thinking' && message.content === msg.text)) {
             skippedThinkingBlock = true
-            return { messages: base, streamingText: '' }
+            return {
+              messages: base,
+              streamingText: '',
+              ...(bufferedThinking ? { streamingResponseChars: s.streamingResponseChars + bufferedThinking.length } : {}),
+            }
           }
           if (last && last.type === 'thinking') {
             const updated = [...base]
@@ -6012,7 +6191,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               restoreIdleAfterPermissions: false,
               activeThinkingId: last.id,
               streamingText: '',
-              streamingResponseChars: s.streamingResponseChars + msg.text.length,
+              streamingResponseChars: s.streamingResponseChars + bufferedThinking.length + msg.text.length,
             }
           }
           const id = nextId()
@@ -6022,7 +6201,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             restoreIdleAfterPermissions: false,
             activeThinkingId: id,
             streamingText: '',
-            streamingResponseChars: s.streamingResponseChars + msg.text.length,
+            streamingResponseChars: s.streamingResponseChars + bufferedThinking.length + msg.text.length,
           }
         })
         if (!skippedThinkingBlock) ensureElapsedTimer()
@@ -6038,14 +6217,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const parentToolUseId = msg.parentToolUseId ?? getPendingToolParentUseId(sessionId, toolUseId)
         rememberPendingToolParentUseId(sessionId, toolUseId, parentToolUseId)
         update((s) => {
+          const bufferedThinking = consumePendingThinkingDelta(sessionId)
           // 流式路径上，工具块的 content_start 已经把待定正文冲刷成一条消息了
           // （见 case 'content_start' 里 blockType !== 'text' 的分支）。但整块兜底
           // 路径只发 tool_use_complete、不发 content_start —— 不在这里补一次冲刷，
           // 工具调用前后的两段正文就会跨消息粘成一条。
           const pendingText = `${s.streamingText}${consumePendingDelta(sessionId)}`
+          const withThinking = applyPendingThinkingDeltaToMessages(s.messages, bufferedThinking)
           const base = pendingText.trim()
-            ? appendAssistantTextMessage(s.messages, pendingText, Date.now())
-            : s.messages
+            ? appendAssistantTextMessage(withThinking, pendingText, Date.now())
+            : withThinking
           return {
             messages: toolUseId
               ? upsertToolUseMessage(base, toolUseId, (existing) => ({
@@ -6155,6 +6336,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             input: msg.input,
             description: msg.description,
             ...(msg.displayName ? { displayName: msg.displayName } : {}),
+            ...(msg.antigravityToolName ? { antigravityToolName: msg.antigravityToolName } : {}),
+            ...(msg.subagentName ? { subagentName: msg.subagentName } : {}),
+            ...(msg.supportsAllowAlways !== undefined ? { supportsAllowAlways: msg.supportsAllowAlways } : {}),
+            ...(msg.allowAlwaysLabel ? { allowAlwaysLabel: msg.allowAlwaysLabel } : {}),
           }
           const pendingPermissions = {
             ...getPendingPermissionRecord(s),
@@ -6207,6 +6392,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                     input: msg.input,
                     description: msg.description,
                     ...(msg.displayName ? { displayName: msg.displayName } : {}),
+                    ...(msg.antigravityToolName ? { antigravityToolName: msg.antigravityToolName } : {}),
+                    ...(msg.subagentName ? { subagentName: msg.subagentName } : {}),
+                    ...(msg.supportsAllowAlways !== undefined ? { supportsAllowAlways: msg.supportsAllowAlways } : {}),
+                    ...(msg.allowAlwaysLabel ? { allowAlwaysLabel: msg.allowAlwaysLabel } : {}),
                     timestamp: Date.now(),
                   }],
           }
@@ -6220,7 +6409,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           cooldownScope: 'permission-prompt',
           requestAttention: true,
           title: 'Claude Code Haha 需要你的确认',
-          body: msg.request.reason || 'Computer Use 正在等待允许。',
+          body: msg.request.reason || '操作电脑正在等待允许。',
           target: { type: 'session', sessionId },
         })
         update((session) => {
@@ -6387,16 +6576,20 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const completedAt = Date.now()
         const wasAgentRunning = session.chatState !== 'idle'
         const wasScheduledTaskTurn = validScheduledTaskTrigger(msg.scheduledTask) || isScheduledTaskTurn(session)
+        const bufferedThinking = consumePendingThinkingDelta(sessionId)
         const text = `${session.streamingText}${consumePendingDelta(sessionId)}`
-        let completionMessages = session.messages
+        let completionMessages = applyPendingThinkingDeltaToMessages(session.messages, bufferedThinking)
         if (text.trim()) {
-          completionMessages = appendAssistantTextMessage(session.messages, text, completedAt)
+          completionMessages = appendAssistantTextMessage(completionMessages, text, completedAt)
           update(() => ({
             messages: completionMessages,
             streamingText: '',
           }))
-        } else if (text !== session.streamingText) {
-          update(() => ({ streamingText: text }))
+        } else if (completionMessages !== session.messages || text !== session.streamingText) {
+          update(() => ({
+            ...(completionMessages !== session.messages ? { messages: completionMessages } : {}),
+            streamingText: text,
+          }))
         }
         const appendedCompletionMessage = completionMessages !== session.messages
         const finalMessages = markPendingToolUseMessagesStopped(completionMessages)
@@ -6411,6 +6604,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           : null
         const hasRunningBackgroundAgents = hasRunningBackgroundTasks(session.backgroundAgentTasks)
         if (session.elapsedTimer) clearInterval(session.elapsedTimer)
+        pendingGuidedMessageStash.delete(sessionId)
         set(state => ({
           unreadCompletions: marker ? new Map(state.unreadCompletions).set(sessionId, marker) : state.unreadCompletions,
           sessions: updateSessionIn(state.sessions, sessionId, current => ({
@@ -6454,19 +6648,33 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
       case 'user_message_replay': {
         update((session) => {
+          const bufferedThinking = consumePendingThinkingDelta(sessionId)
           const pendingText = `${session.streamingText}${consumePendingDelta(sessionId)}`
           // Another client's prompt reaches this one only as the CLI's attempt
           // and then this replay, so a notice shown for that attempt was wrong.
+          const withThinking = applyPendingThinkingDeltaToMessages(session.messages, bufferedThinking)
           const withoutNotice = session.backgroundContinueNoticeId
-            ? session.messages.filter((message) => message.id !== session.backgroundContinueNoticeId)
-            : session.messages
+            ? withThinking.filter((message) => message.id !== session.backgroundContinueNoticeId)
+            : withThinking
           const baseMessages = pendingText.trim()
             ? appendAssistantTextMessage(withoutNotice, pendingText, Date.now())
             : withoutNotice
+          const nextMessages = appendReplayedUserMessage(baseMessages, msg.content, Date.now(), msg.sessionReferences, msg.collaboration, msg.scheduledTask)
+          const stash = pendingGuidedMessageStash.get(sessionId)
+          if (stash?.length) {
+            const stillOptimisticIds = new Set(
+              nextMessages
+                .filter((message) => message.type === 'user_text' && message.optimisticQueued)
+                .map((message) => message.id),
+            )
+            const remaining = stash.filter((entry) => stillOptimisticIds.has(entry.messageId))
+            if (remaining.length > 0) pendingGuidedMessageStash.set(sessionId, remaining)
+            else pendingGuidedMessageStash.delete(sessionId)
+          }
           return {
             pendingBackgroundContinue: [],
             backgroundContinueNoticeId: undefined,
-            messages: appendReplayedUserMessage(baseMessages, msg.content, Date.now(), msg.sessionReferences, msg.collaboration, msg.scheduledTask),
+            messages: nextMessages,
             // A consumed human guide belongs to the existing scheduled turn;
             // only a new ordinary turn restores ordinary reply notifications.
             scheduledTaskTurn: validScheduledTaskTrigger(msg.scheduledTask) ||
@@ -6581,9 +6789,37 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           update((s) => ({ messages: [...s.messages, errorMessage] }))
           break
         }
+        const guidedStash = pendingGuidedMessageStash.get(sessionId)
+        const isNonFatalMidTurnGuideRejection =
+          (msg.code === 'ANTIGRAVITY_TURN_BUSY' && session && session.chatState !== 'idle') ||
+          (msg.code === 'ANTIGRAVITY_UNSUPPORTED' && Boolean(guidedStash?.length) && session && session.chatState !== 'idle')
+        if (isNonFatalMidTurnGuideRejection) {
+          const rejectedGuide = guidedStash?.shift()
+          if (guidedStash && guidedStash.length === 0) {
+            pendingGuidedMessageStash.delete(sessionId)
+          }
+          if (rejectedGuide) {
+            update((s) => {
+              const filteredMessages = s.messages.filter((message) => message.id !== rejectedGuide.messageId)
+              const existingQueue = s.queuedUserMessages ?? []
+              const shouldRequeue =
+                msg.code === 'ANTIGRAVITY_TURN_BUSY' &&
+                !existingQueue.some((entry) => entry.id === rejectedGuide.queued.id)
+              return {
+                messages: filteredMessages,
+                ...(shouldRequeue ? { queuedUserMessages: [rejectedGuide.queued, ...existingQueue] } : {}),
+              }
+            })
+            useUIStore?.getState().addToast({ type: 'error', message: msg.message })
+          } else {
+            update((s) => ({ messages: [...s.messages, errorMessage] }))
+          }
+          break
+        }
         update((s) => {
+          const bufferedThinking = consumePendingThinkingDelta(sessionId)
           const pendingText = `${s.streamingText}${consumePendingDelta(sessionId)}`
-          let newMessages = s.messages
+          let newMessages = applyPendingThinkingDeltaToMessages(s.messages, bufferedThinking)
           if (pendingText.trim()) {
             newMessages = appendAssistantTextMessage(newMessages, pendingText, Date.now())
           }
@@ -6698,6 +6934,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         update(() => ({ promptSuggestion: msg.suggestion }))
         break
       }
+      case 'browser_use_activity':
+        useBrowserUseStore.getState().applyActivityEvent(sessionId, msg.activity)
+        break
+      case 'browser_use_takeover':
+        useBrowserUseStore.getState().applyTakeoverEvent(sessionId, msg.takeover)
+        break
       case 'session_title_updated':
         useSessionStore.getState().updateSessionTitle(msg.sessionId, msg.title)
         useTabStore.getState().updateTabTitle(msg.sessionId, msg.title)
@@ -8575,10 +8817,14 @@ type RestoredUserDisplay = {
 }
 
 export function extractRestoredUserDisplay(text: string): RestoredUserDisplay {
-  // The Agent Team switch prefixes an instruction block the user never typed.
+  // The Agent Team and Browser Use switches prefix instruction blocks the user never typed.
   const teamRequest = stripAgentTeamRequest(text)
   if (teamRequest.requested) {
     return { ...extractRestoredUserDisplay(teamRequest.content), modelContent: text }
+  }
+  const browserRequest = stripBrowserUseRequest(text)
+  if (browserRequest.requested) {
+    return { ...extractRestoredUserDisplay(browserRequest.content), modelContent: text }
   }
   const referenceContext = splitSessionReferenceContext(text)
   if (referenceContext.sessionReferences.length) {
@@ -8759,6 +9005,7 @@ function appendOptimisticQueuedUserMessage(
   messages: UIMessage[],
   message: QueuedUserMessage,
   timestamp: number,
+  id = nextId(),
 ): UIMessage[] {
   const displayContent = message.displayContent.trim()
   const modelContent = message.content.trim()
@@ -8768,7 +9015,7 @@ function appendOptimisticQueuedUserMessage(
   return [
     ...messages,
     {
-      id: nextId(),
+      id,
       type: 'user_text',
       content: displayContent,
       ...(message.sessionReferences?.length ? { sessionReferences: message.sessionReferences } : {}),
