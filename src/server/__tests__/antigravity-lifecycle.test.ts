@@ -468,16 +468,28 @@ describe('Antigravity CLI update, login, and logout lifecycle', () => {
     // emit an auth URL) guarantees the first is superseded. No gate, no log parsing.
     await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginDelayMs: 2000 }), 'utf8')
     const firstStart = startAntigravityLogin()
-    // Attach the rejection expectation up front so the inevitable "superseded"
-    // rejection is handled the moment it lands instead of surfacing as an
-    // unhandled rejection while the second login is starting.
-    const superseded = expect(firstStart).rejects.toThrow(/superseded/i)
+    // Capture the first login's outcome through a handler attached synchronously in this
+    // same tick, so the eventual "superseded" rejection is both handled (no unhandled
+    // rejection while the second login runs) and its result is recorded the instant it
+    // settles. We deliberately do NOT use `expect(firstStart).rejects.toThrow()` here:
+    // bun 1.4.x's rejects matcher can wrongly report "resolved" when the promise settles
+    // in a microtask between attaching the expectation and awaiting it, which is exactly
+    // what made this assertion flaky on CI.
+    const firstOutcome = firstStart.then(
+      () => ({ superseded: false as const, message: '' }),
+      (error: unknown) => ({
+        superseded: true as const,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    )
     // Called synchronously after the first, so generation advances while the first
     // is still sleeping on its 2000ms delay. Both share the same slow state.
     const secondStart = await startAntigravityLogin()
     const completed = await completeAntigravityLogin(secondStart.flowId, '4%2F0EncodedCode==')
     expect(completed.antigravity.status).toBe('ready')
-    await superseded
+    const firstResult = await firstOutcome
+    expect(firstResult.superseded).toBe(true)
+    expect(firstResult.message).toMatch(/superseded/i)
   }, 20_000)
 
   test('in-flight discovery started before logout cannot overwrite signed-out state back to ready', async () => {
